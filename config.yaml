@@ -61,7 +61,8 @@ tag:
 covers:
   folder: covers
 
+# `beatpub report` — the weekly overview; `--send` mails it (see docs/WORKFLOW.md for the app password).
 report:
-  email_to: capryonthebeat@gmail.com
-  smtp_user: capryonthebeat@gmail.com
-  days: 7
+  email_to: capryonthebeat@gmail.com     # who gets the mail
+  smtp_user: capryonthebeat@gmail.com    # the Gmail account that sends it
+  days: 7                                # how many days back the report looks

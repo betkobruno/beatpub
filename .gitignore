@@ -2,6 +2,7 @@
 client_secret.json
 client_secret*.json*
 token.json
+report_password.txt
 .env
 
 # generated media and drafts

@@ -86,7 +86,7 @@ class CoversConfig:
 
 @dataclass(frozen=True)
 class ReportConfig:
-    """Settings for a mailed report. Read and validated only — nothing uses them yet."""
+    """`beatpub report`: how many days it covers and, for --send, who mails it to whom (Gmail)."""
     email_to: str = ""
     smtp_user: str = ""
     days: int = 7

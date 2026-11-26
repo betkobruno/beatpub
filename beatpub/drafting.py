@@ -210,6 +210,13 @@ def fit_description(env: jinja2.Environment, name: str, context: dict[str, Any],
         shown.pop()
 
 
+def description_pair(meta: Meta, config: Config, templates: Path, name: str, url: str) -> tuple[str, str]:
+    """A description template rendered without and with the beat's link (no tags): what does the link add?"""
+    env, context = template_env(templates), base_context(meta, config)
+    plain = clean_block(render_template(env, name, {**context, "beatstars_url": ""}))
+    return plain, clean_block(render_template(env, name, {**context, "beatstars_url": url}))
+
+
 # ----------------------------------------------------------------------------- privacy
 def rfc3339(when: datetime) -> str:
     return when.isoformat(timespec="seconds")

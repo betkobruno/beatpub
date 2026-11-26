@@ -18,12 +18,13 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeR
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, audiotag, drafting, log, rotation, schedule, youtube
+from . import __version__, audiotag, beatstars, drafting, log, rotation, schedule, youtube
+from . import report as reporting
 from .youtube import YouTubeError
 from .config import Config, ConfigError, find_root, load_config
 from .drafting import DRAFT_NAME, SHORT_DRAFT_NAME, Draft, DraftError
 from .meta import (META_NAME, Meta, MetaError, beat_dir, collabs_from_handles, credit_line, find_audio,
-                   find_cover, load_meta, meta_yaml_text, next_pool_cover, normalize_slug, parse_beat_name,
+                   find_cover, find_inputs, load_meta, meta_yaml_text, next_pool_cover, normalize_slug, parse_beat_name,
                    pool_covers, take_pool_cover)
 from .render import FFMPEG_HINT, RenderError, render_beat
 from .short import render_short
@@ -133,6 +134,12 @@ def doctor() -> None:
                       "(Windows hides the real extension)") if stray else \
                 "missing — needed for YouTube only; see docs/YOUTUBE_API_SETUP.md"
         rows.append(("ok" if ok else "warn", "client_secret.json", detail))
+
+        if config.report.email_to:
+            stored = reporting.password_path(config).is_file()
+            rows.append(("ok" if stored else "warn", "report mail",
+                         f"to {config.report.email_to} · app password stored" if stored else
+                         "no app password stored — run `beatpub report --set-password` before `beatpub report --send`"))
 
         ok, detail = secret_status(config.token_path, ("refresh_token", "token"))
         rows.append(("ok" if ok else "warn", "token.json",
@@ -1122,6 +1129,275 @@ def stats(
     if missing:
         say(f"note: {missing} upload(s) are no longer on YouTube (deleted?) — shown as \"gone\"")
     say(f"wrote {config.root / log.STATS_NAME}  (totals since upload; the --days filter is by upload date)")
+
+
+# ----------------------------------------------------------------------------- report
+def print_report(report: reporting.Report) -> None:
+    console.rule(Text(report.title, style="bold"), align="left")
+    for note in report.notes:
+        console.print("[yellow]note:[/yellow]", end=" ")
+        say(note)
+    for heading, line, columns, rows in reporting.tables(report):
+        if not rows:
+            say(f"{heading}: {line}")
+            continue
+        table = Table(title=heading + (f" — {line}" if line else ""), title_justify="left")
+        for name in columns:
+            table.add_column(name.removesuffix(" #"), justify="right" if name.endswith(" #") else "left", overflow="fold")
+        for row in rows:
+            table.add_row(*(Text(str(cell)) for cell in row))
+        console.print(table)
+
+
+@app.command()
+def report(
+    send: bool = typer.Option(False, "--send", help="Also mail it as HTML to report.email_to (Gmail SMTP)"),
+    set_password: bool = typer.Option(False, "--set-password", help="Store the Gmail app password for --send, then exit"),
+    schedule_task: bool = typer.Option(False, "--schedule", help="Windows: run `beatpub report --send` every Monday 09:00"),
+    days: int = typer.Option(0, "--days", min=0, help="How many days back (default: report.days in config.yaml)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print what would be asked, sent or registered; do none of it"),
+) -> None:
+    """The last days' uploads with views, likes and comments, totals, the queue and the artist pairs; --send mails it."""
+    config = get_config()
+    try:
+        if set_password:
+            reporting.check_mail_settings(config)
+            if dry_run:
+                say(f"dry run — would ask for the app password of {config.report.smtp_user} and store it in "
+                    f"{reporting.PASSWORD_NAME}")
+                return
+            say(f"The app password for {config.report.smtp_user} — 16 letters from {reporting.APP_PASSWORD_URL} "
+                "(not your normal Google password). It is not shown while you type or paste.")
+            path = reporting.save_password(config, typer.prompt("App password", hide_input=True))
+            say(f"stored in {path.name} (gitignored, never printed) — try it with: beatpub report --send")
+            return
+        if schedule_task:
+            register_report_task(dry_run)
+            return
+        if send:
+            reporting.check_mail_settings(config)
+            password = "" if dry_run else reporting.read_password(config)
+    except reporting.ReportError as exc:
+        raise fail(str(exc)) from None
+
+    span = days or config.report.days
+    rows = log.read_published(config.root / log.PUBLISHED_NAME)
+    ids = [row["videoId"] for row in log.recent_rows(rows, 0)]
+    stats: dict = {}
+    notes: list[str] = []
+    has_numbers = bool(ids) and not dry_run
+    if dry_run:
+        say("dry run — this read-only request would be sent:" if ids else "dry run — nothing uploaded yet, no request")
+        for start in range(0, len(ids), 50):
+            say(f"  GET {API}/youtube/v3/videos?part=statistics&maxResults=50&id={','.join(ids[start:start + 50])}")
+        notes.append("dry run: YouTube was not asked, so the numbers are left out")
+    elif ids:
+        try:
+            stats = youtube.fetch_stats(youtube.get_service(config), ids)
+        except YouTubeError as exc:                         # the report still goes out, and says why it is thin
+            has_numbers = False
+            notes.append(f"YouTube's numbers are missing: {exc}")
+    result = reporting.build(rows, stats, schedule.queue(config), lambda slug: queue_artists(config, slug), span,
+                             has_numbers=has_numbers or not ids, notes=tuple(notes))
+    print_report(result)
+    if not send:
+        return
+    r = config.report
+    if dry_run:
+        say(f"dry run — would log in to {reporting.SMTP_HOST}:{reporting.SMTP_PORT} (STARTTLS) as {r.smtp_user} and "
+            f"mail the report above as HTML to {r.email_to}, subject \"{result.subject}\". Nothing was sent.")
+        return
+    try:
+        reporting.send(reporting.build_message(result, r.smtp_user, r.email_to), r.smtp_user, password)
+    except reporting.ReportError as exc:
+        raise fail(str(exc)) from None
+    say(f"sent to {r.email_to}: {result.subject}")
+
+
+def register_report_task(dry_run: bool) -> None:
+    """Windows Task Scheduler: `beatpub report --send` every Monday at 09:00, with this environment's beatpub.exe."""
+    exe = reporting.beatpub_exe()
+    command = reporting.schedule_command(exe)
+    shown = subprocess.list2cmdline(command)
+    if dry_run:
+        say("dry run — this would be run to register the weekly task (nothing is registered):")
+        say("  " + shown)
+        return
+    if not reporting.is_windows():
+        raise reporting.ReportError("--schedule uses the Windows Task Scheduler; on macOS add a cron or launchd job "
+                                    "that runs `beatpub report --send`")
+    if not exe.is_file():
+        raise reporting.ReportError(f"{exe} not found — run this from the project's environment (.venv)")
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise reporting.ReportError(f"could not run schtasks ({type(exc).__name__})") from None
+    if done.returncode != 0:
+        raise reporting.ReportError(f"schtasks refused the task: {(done.stderr or done.stdout).strip()[-500:]}")
+    say(f"registered \"{reporting.TASK_NAME}\": every Monday at {reporting.TASK_TIME}, while you are logged in to Windows")
+    say("  runs: " + command[command.index("/TR") + 1])
+    say(f"  remove it with: schtasks /Delete /TN \"{reporting.TASK_NAME}\" /F")
+    say("  it needs the app password (`beatpub report --set-password`) and a working YouTube login; when the login "
+        "has expired the mail still comes, with a note instead of the numbers")
+
+
+# ----------------------------------------------------------------------------- BeatStars: pack + relink
+@app.command()
+def pack(
+    slug: str = typer.Argument(..., help=SLUG_HELP),
+    force: bool = typer.Option(False, "--force", help="Copy everything again"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be copied and written; write nothing"),
+) -> None:
+    """Everything for the BeatStars upload form → out/beatstars/: tagged MP3, your clean beat file, cover, info.txt."""
+    slug = normalize_slug(slug)
+    config, folder, meta = load_beat(slug)
+    try:
+        audio, cover = find_inputs(folder)
+        draft_path = folder / "out" / DRAFT_NAME
+        if draft_path.is_file():
+            tags = drafting.read_draft(draft_path, slug).tags
+        else:
+            tags = drafting.build_tags(meta, drafting.load_tag_pools(config.root / "templates"))[0] if meta.type_beat else []
+            say("tags: from the templates — this beat has no draft yet, so its artist pair is not fixed")
+        if not meta.title:
+            raise MetaError("no title: put it in the audio file name or set `title:` in meta.yaml")
+        done = beatstars.pack(folder, audio, cover, meta, tags, force=force, dry_run=dry_run, say=say)
+    except (MetaError, DraftError) as exc:
+        raise fail(str(exc)) from None
+    if audiotag.spec_for(config, "mp3") is None:
+        say("note: beat.mp3 has no producer tag in it (mp3 is not in tag.apply_to in config.yaml)")
+    if audio.suffix.lower() != ".wav":
+        say(f"note: your beat file is {audio.suffix.lower()}, not WAV — it was copied as it is")
+    if done and not dry_run:
+        say(f"packed: {folder / 'out' / beatstars.PACK_DIR}")
+        say(f"next: upload it on BeatStars, then: beatpub relink {slug} <the beat's link>")
+
+
+def link_plan(config: Config, folder: Path, meta: Meta, url: str, is_short: bool, video_link: str) -> tuple[str, str]:
+    """The description template without and with the link, as it stands on YouTube (the Short's video link filled in)."""
+    name = "short_description.txt" if is_short else "description.txt"
+    plain, linked = drafting.description_pair(meta, config, config.root / "templates", name, url)
+    if is_short and video_link:
+        plain, linked = (text.replace(drafting.URL_PLACEHOLDER, video_link) for text in (plain, linked))
+    return plain, linked
+
+
+@app.command()
+def relink(
+    slug: str = typer.Argument(..., help=SLUG_HELP),
+    url: str = typer.Argument(..., help="The beat's BeatStars link, e.g. https://bsta.rs/nUkiAU"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Change the YouTube descriptions without asking"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print what would be written and sent; change nothing"),
+) -> None:
+    """Store the beat's BeatStars link in meta.yaml and add the Purchase line to its uploaded video and Short."""
+    slug = normalize_slug(slug)
+    config, folder, meta = load_beat(slug)
+    out, old = folder / "out", meta.beatstars_url
+    try:
+        url = beatstars.check_url(url)
+        kinds = [("video", False, out / log.PUBLISH_JSON, out / DRAFT_NAME, "YouTube video draft"),
+                 ("Short", True, out / log.SHORT_PUBLISH_JSON, out / SHORT_DRAFT_NAME, "YouTube Short draft")]
+        records = {label: log.read_publish(path) for label, _, path, _, _ in kinds}
+        video_link = str((records["video"] or {}).get("url") or "")
+        plans = {label: link_plan(config, folder, meta, url, is_short,
+                                  str((records[label] or {}).get("linked_video") or video_link) if is_short else "")
+                 for label, is_short, _, _, _ in kinds}
+
+        # 1) meta.yaml
+        line = f'{beatstars.URL_KEY}: "{url}"'
+        if dry_run:
+            say(f"dry run — would write into {folder / META_NAME}: {line}" if old != url else
+                f"dry run — {META_NAME} already has this link")
+        elif beatstars.set_meta_url(folder, url):
+            say(f"{META_NAME}: {line}" + (f"   (was {old})" if old else ""))
+        else:
+            say(f"{META_NAME} already has this link")
+
+        # 2) drafts that are still to be uploaded get the line too, keeping edits and approval
+        names = tuple(path.name for path, _ in draft_files(folder, meta, config))
+        templates = config.root / "templates"
+        was_current = drafting.draft_status(out, drafting.inputs_fingerprint(meta, config, templates, False),
+                                            names) == "current"
+        patched = False
+        for label, is_short, _, draft_path, heading in kinds:
+            if records[label] or not draft_path.is_file():
+                continue
+            item = drafting.read_draft(draft_path, slug)
+            plain, linked = drafting.description_pair(meta, config, templates,
+                                                      "short_description.txt" if is_short else "description.txt", url)
+            text, how = beatstars.patch_description(item.description, plain, linked, old, url)
+            if how == "same":
+                continue
+            say(f"{draft_path.name}: {'would get' if dry_run else 'now has'} the link ({how})")
+            if not dry_run:
+                drafting.write_draft(draft_path, replace(item, description=text), heading, slug)
+                patched = True
+        if patched and was_current:                         # still exactly what `draft` would write: keep them current
+            fresh = load_meta(folder, config, pair=beat_pick(config, slug, folder).artists)
+            drafting.save_state(out, drafting.inputs_fingerprint(fresh, config, templates, False), names)
+    except (MetaError, DraftError) as exc:
+        raise fail(str(exc)) from None
+
+    # 3) what is already on YouTube: fetch the snippet, change only the description, send it back
+    uploaded = [(label, records[label]) for label, _, _, _, _ in kinds if records[label]]
+    if not uploaded:
+        say("nothing of this beat is on YouTube yet — the link will be in its description when it is uploaded")
+        return
+    if dry_run:
+        say("dry run — this is what would be sent (nothing leaves this computer):")
+        for label, record in uploaded:
+            added = [l for _, block in beatstars.link_lines(*plans[label], url) for l in block if l.strip()]
+            say(f"{label}: GET {API}/youtube/v3/videos?part=snippet&id={record['videoId']}")
+            say(f"   PUT {API}/youtube/v3/videos?part=snippet")
+            say('   body: {"id": "' + record["videoId"] + '", "snippet": {the title, tags, categoryId and language exactly '
+                'as just fetched, "description": the fetched description with the link put in}}')
+            say("   the link goes in as: " + " / ".join(added)
+                + "   (a line that already carries a link is changed to this one)")
+        return
+    try:
+        service = youtube.get_service(config)
+    except YouTubeError as exc:
+        raise fail(f"{exc} — {META_NAME} has the link; run the same command again to update YouTube") from None
+    changes, failed = [], 0
+    for label, record in uploaded:
+        try:
+            snippet = youtube.get_snippet(service, record["videoId"])
+            if snippet is None:
+                raise YouTubeError("it is no longer on YouTube")
+            text, how = beatstars.patch_description(str(snippet.get("description") or ""), *plans[label], old, url)
+        except (YouTubeError, DraftError) as exc:
+            failed += 1
+            console.print(f"[yellow]{label} not changed:[/yellow]", end=" ")
+            say(f"{record.get('url')}: {exc}")
+            continue
+        if how == "same":
+            say(f"{label}: {record.get('url')} already has the link — nothing to do")
+            continue
+        before = str(snippet.get("description") or "").split("\n")
+        say(f"{label}: {record.get('url')} — \"{snippet.get('title', '')}\", the description gets ({how}):")
+        for new_line in (l for l in text.split("\n") if l.strip() and l not in before):
+            say("   + " + new_line)
+        changes.append((label, record, snippet, text))
+    if changes and not yes:
+        if not interactive():
+            raise fail("YouTube not changed: no terminal to ask in — run the same command with --yes")
+        if not typer.confirm(f"Change {'these descriptions' if len(changes) > 1 else 'this description'} on YouTube?",
+                             default=False):
+            say(f"YouTube not changed. {META_NAME} has the link; run the same command again to update YouTube.")
+            raise typer.Exit(1)
+    for label, record, snippet, text in changes:
+        try:
+            youtube.update_description(service, record["videoId"], snippet, text)
+        except YouTubeError as exc:
+            failed += 1
+            console.print(f"[yellow]{label} not changed:[/yellow]", end=" ")
+            say(str(exc))
+            continue
+        record.update({"beatstars_url": url, "relinkedAt": log.now_iso()})
+        log.write_publish(out / (log.SHORT_PUBLISH_JSON if label == "Short" else log.PUBLISH_JSON), record)
+        say(f"{label} updated: {record.get('url')}")
+    if failed:
+        raise fail(f"{failed} description(s) not changed — see above; the same command can be run again")
 
 
 # ----------------------------------------------------------------------------- YouTube: auth + learn

@@ -33,7 +33,9 @@ Short, uploaded to your channel with titles, descriptions and tags in your house
 3. `beatpub auth` — opens the browser once; the login is kept in `token.json`.
 4. `beatpub learn` — optional: reads your own videos and shows your best title patterns and tags.
 
-`client_secret.json` and `token.json` are private; they are gitignored and never printed.
+`client_secret.json`, `token.json` and `report_password.txt` (the Gmail app password for
+`beatpub report --send`, stored by `beatpub report --set-password`) are private; they are gitignored and
+never printed. `beatpub report --schedule` registers the Monday 09:00 mail in the Windows Task Scheduler.
 
 ## Per beat
 
@@ -44,6 +46,9 @@ beatpub run tuesday-night --dry-run               # 3. optional: see everything 
 beatpub run tuesday-night                         # 4. render → Short → draft → asks you to approve → uploads both
 beatpub stats                                     # 5. later: views, likes, comments
 beatpub queue                                     #    any time: what goes public when (the scheduling chain)
+beatpub pack tuesday-night                        # BeatStars: out\beatstars\ gets the tagged MP3, clean WAV, cover, info.txt
+beatpub relink tuesday-night https://bsta.rs/…    #    after uploading there: the link → meta.yaml + the YouTube descriptions
+beatpub report --send                             # weekly: uploads, numbers, queue and artist pairs, mailed to you
 ```
 
 A month at once: put the beat folders in `beats\2027-01\` (`01-ran-away`, `02-tuesday-night`, …) and
@@ -69,7 +74,7 @@ beatpub clean --folder 2027-01                    # afterwards: delete the big r
 - Until the YouTube API audit passes (`audit_passed: false`), YouTube keeps every upload private.
 
 The single steps: `render`, `short render`, `draft`, `approve`, `upload`, `short upload`,
-`thumbnail`, `queue`, `clean`, `stats`, `learn`, `auth`, `doctor`, `new` — all explained in the manual, and
+`thumbnail`, `queue`, `clean`, `stats`, `report`, `pack`, `relink`, `learn`, `auth`, `doctor`, `new` — all explained in the manual, and
 `beatpub <command> --help` lists the options.
 
 `draft --ai` lets Claude refine the template draft. It needs `ai_model` in `config.yaml`,

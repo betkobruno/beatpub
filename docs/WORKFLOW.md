@@ -41,9 +41,10 @@ name is what you type in every command, so keep it short and without spaces.
 the phone is fine). The photo can be left out: the beat then takes the oldest picture from
 the `covers\` folder ([the cover pool](#the-cover-pool)).
 
-**4. If the beat is on BeatStars already,** add its link (see
-[section 3](#3-channel-defaults-and-per-beat-changes)). Without it the description has no
-"Purchase:" line.
+**4. If the beat is on BeatStars already,** add its link: `beatpub relink tuesday-night
+https://bsta.rs/…`. Without it the description has no "Purchase:" line. If it is not on
+BeatStars yet, carry on — the link can be added after uploading
+([the BeatStars loop](#the-beatstars-loop)).
 
 **5. Run it:**
 
@@ -71,6 +72,48 @@ upload. Type `n` to stop — nothing has been sent. You can then change the draf
 
 That is the whole routine. Want to look before anything is made or sent?
 `beatpub run tuesday-night --dry-run` goes through every step and only prints.
+
+### The BeatStars loop
+
+BeatPub does not upload to BeatStars; it gets everything ready and brings the link back.
+
+**1. Pack** — after the beat is rendered:
+
+```
+beatpub pack tuesday-night
+```
+
+This fills `beats\tuesday-night\out\beatstars\` with what the BeatStars upload form asks for:
+
+| File | What it is |
+|---|---|
+| `beat.mp3` | the tagged MP3 (your producer tag in the sound, title/BPM/key/cover inside) |
+| your beat file, e.g. `Tuesday Night 160 Bpm A#m @caprybeats.wav` | a copy of the clean WAV exactly as you exported it — no tag |
+| your cover photo | the picture the video uses |
+| `info.txt` | title, BPM, key and the tags separated by commas, to copy into the form |
+
+The tags in `info.txt` are the ones of the beat's YouTube draft. Running `pack` again only
+copies what changed.
+
+**2. Upload on BeatStars** by hand, from that folder, and copy the beat's link.
+
+**3. Relink:**
+
+```
+beatpub relink tuesday-night https://bsta.rs/nUkiAU
+```
+
+- The link is written into the beat's `meta.yaml` as `beatstars_url` (the file is created if
+  the beat has none; nothing else in it changes).
+- **If the video and the Short are already on YouTube,** their descriptions get the
+  "Purchase: …" line, in the same place a fresh draft has it. BeatPub reads the description
+  as it is on YouTube right now, shows you the line it adds and asks before changing it
+  (`--yes` skips the question). The title, the tags and everything else you may have changed in
+  YouTube Studio stay as they are.
+- **If the beat is not uploaded yet,** the line goes into its drafts instead (approval is
+  kept) and is there when you upload.
+- A second `relink` with a new link replaces the old one. With the same link it does nothing.
+- `--dry-run` shows what would be written and sent.
 
 ### A whole month at once
 
@@ -308,7 +351,7 @@ The "free …" search tags stay in either way — that is how the channel is fou
 | `similar` | Similar artists; tags only. Usual: the other artists of the rotation. |
 | `mood` | Mood words; tags only. |
 | `free` | `false` removes (FREE) and the free hashtags. |
-| `beatstars_url` | This beat's link → the "Purchase:" line. |
+| `beatstars_url` | This beat's link → the "Purchase:" line. `beatpub relink` writes it for you. |
 | `playlist` | A different playlist, by its exact name on the channel. |
 | `publish` | When and how the video goes out, instead of the next free slot — see [Scheduling](#4-scheduling). |
 | `tags_extra` | Extra tags for this beat, added after the usual ones (before the similar artists). |
@@ -573,6 +616,73 @@ beatpub clean --folder 2027-01
 The tagged `beat.mp3` goes too. If you still send it to artists, copy it somewhere first,
 or get it back later with `beatpub render <folder> --force` (that does not upload anything).
 
+### `beatpub pack <folder>` — get the BeatStars upload ready
+
+Copies the tagged `beat.mp3`, your clean beat file and the cover into `out\beatstars\` and
+writes `info.txt` (title, BPM, key, tags). Needs the beat rendered. See
+[the BeatStars loop](#the-beatstars-loop).
+
+| Option | What it does |
+|---|---|
+| `--force` | Copy everything again. |
+| `--dry-run` | Show what would be copied and written. |
+
+### `beatpub relink <folder> <link>` — bring the BeatStars link back
+
+Writes the link into `meta.yaml` and adds the "Purchase:" line to the descriptions of the
+uploaded video and Short (or to the drafts, before uploading).
+
+| Option | What it does |
+|---|---|
+| `--yes` | Change the YouTube descriptions without asking. |
+| `--dry-run` | Show what would be written and sent. |
+
+### `beatpub report` — the weekly overview
+
+```
+beatpub report
+```
+
+Prints, for the last 7 days (`report.days` in `config.yaml`):
+
+- every upload — video or Short, views, likes, comments and its publish date
+- the totals for videos, Shorts and both
+- the queue: what goes public from today on, through its last date
+- the artist-pair table (over all uploads so far, like `beatpub stats`)
+
+| Option | What it does |
+|---|---|
+| `--send` | Also mails it, as a formatted mail, to `report.email_to`. |
+| `--set-password` | Stores the Gmail app password that `--send` needs. Once. |
+| `--schedule` | Makes Windows send the report by itself every Monday at 09:00. Once. |
+| `--days 30` | A different number of days this time. |
+| `--dry-run` | Show what would be asked, sent or registered. |
+
+**Mailing it (`--send`), set up once:**
+
+1. The mail is sent from the Gmail account in `report.smtp_user` to `report.email_to`
+   (both in `config.yaml`; they can be the same address).
+2. That Gmail account needs 2-Step Verification on. Then create an **app password** at
+   <https://myaccount.google.com/apppasswords> (name it "BeatPub"). Google shows 16 letters.
+3. `beatpub report --set-password` and paste them (nothing shows while you type). The
+   password is kept in `report_password.txt` in the main folder — private like
+   `token.json`, never uploaded to GitHub and never printed. It is not your normal Google
+   password and only allows sending mail; you can delete it at the same Google page any time.
+4. `beatpub report --send` — check your inbox.
+
+**Every Monday by itself (`--schedule`):** `beatpub report --schedule` adds a task named
+"BeatPub weekly report" to the Windows Task Scheduler. It runs `beatpub report --send`
+every Monday at 09:00 while you are logged in to Windows (if the computer is off at that
+time, that week is skipped). Running the command again just replaces the task. To remove it:
+
+```
+schtasks /Delete /TN "BeatPub weekly report" /F
+```
+
+If the YouTube login has expired when the task runs ([section 6](#6-when-the-login-expires)),
+the mail still comes — with the queue, and a line saying the numbers are missing and to run
+`beatpub auth`.
+
 ### `beatpub stats` — how the uploads are doing
 
 Views, likes and comments of everything BeatPub uploaded: one table for videos, one for
@@ -694,6 +804,10 @@ it, run the same command again; finished steps are skipped. The common ones:
 | `quota is used up` | YouTube's daily limit. Try again tomorrow (it resets at midnight Pacific time). |
 | `could not reach YouTube` | Internet problem. Run the command again. |
 | `the video has not been uploaded yet` | Run `beatpub upload <folder>` before `beatpub short upload <folder>`. |
+| `no app password is stored` | `beatpub report --set-password` — see [`beatpub report`](#beatpub-report--the-weekly-overview). |
+| `Gmail refused the login` | The app password is wrong or was deleted. Create a new one and run `beatpub report --set-password` again. |
+| `beat.mp3 is not in …` (from `pack`) | Render the beat first: `beatpub render <folder>` (with `--force` if you cleaned it). |
+| `… is not a link` | `relink` wants the whole link, starting with `https://`. |
 
 ### The upload stopped halfway
 
@@ -728,7 +842,9 @@ playlist by hand in YouTube Studio this once, and fix the name for next time.
 
 ### The title, description or tags are wrong after uploading
 
-Fix them in YouTube Studio. BeatPub does not change videos that are already uploaded.
+Fix them in YouTube Studio. BeatPub does not change videos that are already uploaded — with
+one exception: `beatpub relink` adds the beat's "Purchase:" line to the description, and
+leaves the rest of it as it is.
 
 ### The Short picked the wrong part
 

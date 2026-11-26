@@ -18,8 +18,12 @@ and `short.mp4` (9:16, the beat's best 30 s).
 **Phase 2:** YouTube — learn the channel's existing titles/descriptions/tags, draft new ones
 from templates, upload the video (thumbnail + playlist), then upload the Short with a link
 to the video, log both.
-**Phase 3 (later, NOT now):** BeatStars upload. Do not build it. The only trace of it is the
-`beatstars_url` field in `meta.yaml`, which the owner pastes by hand.
+**Phase 3 (later, NOT now):** BeatStars upload. Do not build it. What exists is the loop
+around the owner's manual upload: `beatpub pack` gathers the files and texts for the
+BeatStars form, `beatpub relink` brings the beat's link back into `meta.yaml`
+(`beatstars_url`) and the YouTube descriptions. Nothing talks to BeatStars.
+
+Also: `beatpub report` — a weekly overview, printed or mailed to the owner.
 
 YouTube only. No Instagram, no TikTok. Non-goals: GUI, a daemon, stems, multiple channels,
 anything cloud-hosted.
@@ -33,8 +37,10 @@ anything cloud-hosted.
 - Nothing is uploaded without an approved draft (`out/draft.yaml` with `approved: true`)
   unless `--yes` is passed. `--dry-run` must work on every command and print exactly what
   would be sent.
-- Secrets (`client_secret.json`, `token.json`) live in the project root, are gitignored,
-  and are never printed.
+- Secrets (`client_secret.json`, `token.json`, `report_password.txt`) live in the project
+  root, are gitignored, and are never printed.
+- Nothing already on YouTube is changed, with one exception: `relink` rewrites a
+  description to add the beat's link, after showing the change and asking (unless `--yes`).
 - **Until the YouTube API compliance audit passes, every upload is forced to private by
   YouTube regardless of what we send.** `config.yaml` → `privacy_default: private`.
   Print a reminder when a non-private status is requested while `audit_passed: false`.
@@ -58,7 +64,7 @@ beatpub/
   .gitignore
   beatpub/
     __init__.py
-    cli.py                  typer app: new, render, learn, draft, approve, upload, thumbnail, run, auth, doctor, short, stats, queue, clean
+    cli.py                  typer app: new, render, learn, draft, approve, upload, thumbnail, run, auth, doctor, short, stats, queue, clean, report, pack, relink
     config.py               load/validate config.yaml
     meta.py                 beats/<slug>/meta.yaml + the file-name parser + input discovery
     render.py               16:9 frame, thumbnail, ffmpeg video, mp3 + tags   (port of scripts/render.py)
@@ -69,6 +75,8 @@ beatpub/
     schedule.py             the scheduling chain: next free slot, queue; finding beat and month folders
     rotation.py             the artist rotation: which pair a beat's draft gets
     audiotag.py             the producer tag: positions, the numpy tag track, the amix filter
+    report.py               `beatpub report`: contents, text + HTML, Gmail SMTP, the schtasks command
+    beatstars.py            `pack` (out/beatstars/) and `relink` (meta.yaml line, description patch)
   assets/
     tag.wav                 the owner's producer tag (media: gitignored)
   covers/                   the cover pool; covers/used/ holds the pictures already given to a beat
@@ -93,11 +101,13 @@ beatpub/
                             short.mp4 short_frame.png short_cover.jpg short_pick.json
                             draft.yaml publish.json short_draft.yaml short_publish.json
                             pair.json (the title artists the draft was written with, and where they came from)
+                            beatstars/ (written by `beatpub pack`: beat.mp3, the source audio, the cover, info.txt)
   docs/
     SETUP_WINDOWS.md        the owner's walkthrough
     YOUTUBE_API_SETUP.md    Google Cloud + audit walkthrough (owner reads this, you don't need to)
     privacy-policy.md, terms.md, evidence/   audit material
   published.csv             append-only log of what went out (videos and shorts)
+  report_password.txt       the Gmail app password for `report --send` (gitignored)
 ```
 
 ## `meta.yaml` schema
@@ -182,7 +192,11 @@ beatpub stats [--days 30]               views/likes/comments per published video
 beatpub queue                           every beat folder: publish date/time + status, sorted by date; flags duplicates/gaps
 beatpub clean <slug> | --folder X | --all [--dry-run]   uploaded beats only: delete video.mp4 short.mp4 frame.png
                                         short_frame.png beat.mp3 artwork.jpg from out/, print the space freed
-beatpub doctor                          checks ffmpeg, ffprobe, client_secret.json, token, config
+beatpub report [--send] [--days N] [--dry-run]    the last report.days days: uploads + numbers, totals, queue, artist pairs
+beatpub report --set-password | --schedule        store the Gmail app password | register the weekly Windows task
+beatpub pack <slug> [--force] [--dry-run]         → out/beatstars/: beat.mp3, the source audio, the cover, info.txt
+beatpub relink <slug> <url> [--yes] [--dry-run]   beatstars_url → meta.yaml; Purchase line → uploaded descriptions / drafts
+beatpub doctor                          checks ffmpeg, ffprobe, client_secret.json, token, config, tag, cover pool, report mail
 ```
 
 `run`, `render`, `short render`, `draft`, `approve`, `upload` and `short upload` take
@@ -375,6 +389,53 @@ which artists work" comparison; `hook_text` and `short_layout` are logged with e
 `artist_pair` with every upload. An older `published.csv` gets the new columns added, empty,
 the first time a row is appended.)
 
+**report.** `config.yaml` → `report: {email_to, smtp_user, days}`. Rows of `published.csv`
+uploaded in the last `days` days (`--days` overrides) with `videos.list(part=statistics)`
+numbers: per upload kind (video / Short), title, views, likes, comments and publish date
+(`publishAt`; else the upload time when public; else "private (uploaded …)"); totals for
+videos, Shorts and all; the queue (`schedule.queue`) from today through its last date,
+with artists and chain flags; and the artist-pair table over ALL uploads so far (a week of
+uploads is too few to compare pairs). Printed with rich. `--send`: the same as a
+multipart mail (plain text + HTML tables, every value escaped) via `smtplib.SMTP
+("smtp.gmail.com", 587)` → `starttls()` → `login(report.smtp_user, app password)` →
+`send_message`, From `smtp_user`, To `email_to`. The app password is stored by
+`report --set-password` (hidden prompt; the spaces Google shows are stripped) in
+`report_password.txt` in the project root — gitignored, chmod 600 off Windows, never
+printed, not in any error message. If YouTube cannot be asked (expired login), the
+report still prints and is still mailed, with a note in place of the numbers. `--dry-run`
+prints the statistics request and who would be mailed; it contacts nobody. `--schedule`
+runs `schtasks /Create /TN "BeatPub weekly report" /TR "\"<venv>\Scripts\beatpub.exe\"
+report --send" /SC WEEKLY /D MON /ST 09:00 /F` (argument list, no shell; Windows only;
+`<venv>` = the folder of `sys.executable`; `/F` replaces an existing task); with
+`--dry-run` it only prints that command.
+
+**pack.** `beatpub pack <slug>` → `out/beatstars/`: `out/beat.mp3` (the tagged MP3 — error
+with the render hint if it is missing), a copy of the source audio file exactly as exported
+(clean, no producer tag; a non-WAV source is copied as it is, with a note), the cover, and
+`info.txt` with four lines — `Title:`, `BPM:`, `Key:`, `Tags:` (comma-separated: the tags
+of `out/draft.yaml`, else built from the templates). Files that are unchanged (size +
+mtime) are not copied again; anything else in that folder is removed; `clean` leaves the
+folder alone. Local only: no approval needed.
+
+**relink.** `beatpub relink <slug> <url>`: validate the URL (http/https, no spaces or
+`<>`), then (1) write `beatstars_url: "<url>"` into `meta.yaml` by replacing that line
+(or switching on the commented one `beatpub new` wrote, keeping its trailing comment),
+else appending it, else creating the file — every other line stays byte for byte; (2) for
+drafts not uploaded yet, patch their descriptions, keeping edits and `approved`; (3) for
+each of video / Short with a `publish.json`: `videos.list(part=snippet, id)` → patch only
+the description → show the added line(s) → ask (unless `--yes`; no terminal = refuse) →
+`videos.update(part=snippet, body={id, snippet})` where the snippet is the fetched
+`title, tags, categoryId, defaultLanguage, defaultAudioLanguage` unchanged plus the new
+description (videos.update replaces the snippet, so leaving tags out would delete them).
+The patch is template-driven, nothing hard-coded: render the description template without
+and with the link; the lines the link adds are inserted next to the same neighbouring
+lines in the live text (at the top when those are gone); if the old link — or the
+template's link line with any other link — is already there it is replaced; if the new
+link is there nothing is sent. `publish.json` gets `beatstars_url` + `relinkedAt`;
+`published.csv` is not touched. Each of the two is best-effort; a failure exits 1 and the
+command can be run again. `--dry-run` prints the meta line and the GET / PUT it would
+send and touches nothing.
+
 Quota (default): 100 `videos.insert` per day in their own bucket, 10,000 units/day for
 everything else — never a concern at this volume; no quota code needed beyond clear
 error messages.
@@ -401,8 +462,7 @@ audience:     not made for kids
 ```
 
 `config.yaml` holds the owner-specific parts (store URL, socials, playlist), the
-channel defaults (moods, free), the artist rotation, the producer tag and the cover pool.
-(`report:` — `email_to`, `smtp_user`, `days` — is read and validated but nothing uses it yet.) Everything owner-specific comes from
+channel defaults (moods, free), the artist rotation, the producer tag and the cover pool. `report:` holds the settings of `beatpub report`. Everything owner-specific comes from
 `config.yaml` / `meta.yaml`, never hard-coded.
 
 ## Edge cases to handle
@@ -445,6 +505,14 @@ MP3 and the Short without a tag; an MP3 source is tagged too; a missing tag file
 one-line error. Unit tests cover the positions, the numpy track, the ffmpeg commands, the
 rotation (round-robin, wrap-around, own `type_beat` skipped, redraft keeps the pair,
 `--folder` dry run, log / queue / stats) and the pool (oldest first, `used/`, empty).
+
+Report, pack, relink (unit tests, fakes for SMTP / schtasks / YouTube): the report's
+window, totals, queue-through-last-date and pair table; HTML escaping; SMTP host, port,
+STARTTLS, login; the password never appears in output; the exact schtasks command; `pack`
+contents and idempotence; `relink` on real template output — the patched description
+equals a fresh draft with the link, a hand-edited description differs by the one line only,
+the update body differs from the fetched snippet only in `description`, and the real
+google client builds the `videos.update` request.
 
 Phase 2: `beatpub learn` writes examples.json; `beatpub draft` reproduces the house
 format above for the example meta and obeys all limits; `beatpub upload --dry-run` and

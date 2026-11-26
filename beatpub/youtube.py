@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from .config import Config
 
-SCOPES = ["https://www.googleapis.com/auth/youtube"]      # upload, thumbnails, playlists, list
+SCOPES = ["https://www.googleapis.com/auth/youtube"]      # upload, thumbnails, playlists, list, update
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 SETUP_DOC = "docs/YOUTUBE_API_SETUP.md"
 EXAMPLES_NAME = "examples.json"
@@ -466,6 +466,31 @@ def find_playlist(service: Any, name: str) -> str | None:
 def add_to_playlist(service: Any, playlist_id: str, video_id: str) -> None:
     body = {"snippet": {"playlistId": playlist_id, "resourceId": {"kind": "youtube#video", "videoId": video_id}}}
     execute(service.playlistItems().insert(part="snippet", body=body))
+
+
+# ----------------------------------------------------------------------------- changing a description
+SNIPPET_KEPT = ("title", "description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage")
+
+
+def get_snippet(service: Any, video_id: str) -> dict[str, Any] | None:
+    """The video's current snippet (title, description, tags, category …); None if YouTube no longer has it."""
+    response = execute(service.videos().list(part="snippet", id=video_id))
+    items = response.get("items") or []
+    return dict(items[0].get("snippet") or {}) if items else None
+
+
+def description_body(video_id: str, snippet: dict[str, Any], description: str) -> dict[str, Any]:
+    """
+    The videos.update body that changes only the description: videos.update replaces the
+    whole snippet, so the title, tags, category and languages YouTube has now are sent back
+    exactly as they were fetched.
+    """
+    kept = {key: snippet[key] for key in SNIPPET_KEPT if snippet.get(key) not in (None, "", [])}
+    return {"id": video_id, "snippet": {**kept, "description": description}}
+
+
+def update_description(service: Any, video_id: str, snippet: dict[str, Any], description: str) -> dict:
+    return execute(service.videos().update(part="snippet", body=description_body(video_id, snippet, description)))
 
 
 # ----------------------------------------------------------------------------- stats
