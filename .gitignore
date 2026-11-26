@@ -6,6 +6,7 @@ token.json
 
 # generated media and drafts
 beats/*/out/
+beats/*/*/out/
 beats/*/*.wav
 beats/*/*.mp3
 beats/*/*.mp4

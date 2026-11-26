@@ -9,10 +9,15 @@ bpm: 142
 key: "F minor"
 collabs: []                      # co-producer handles; empty = the @handles in the file name
 
-# channel defaults you can override per beat (see config.yaml → defaults)
+# The artists. Without a type_beat line the beat takes the next pair of config.yaml → rotation
+# when its draft is written (and keeps it). With one, the beat uses exactly these artists and
+# does not use up a pair of the rotation.
 # type_beat: ["Dro Kenji", "Juice WRLD"]
-# similar: ["Shaun Sloan", "Polo G", "Lil Durk"]
-# mood: ["melodic"]
+# similar: ["Shaun Sloan", "Polo G"]     # tags only; default = the other artists of the rotation,
+                                         # as many as still fit under YouTube's 500 characters
+
+# channel defaults you can override per beat (see config.yaml → defaults)
+# mood: ["melodic", "pain"]
 # free: true
 # playlist: ""
 
@@ -20,7 +25,7 @@ beatstars_url: ""                # this beat's own bsta.rs link → the "Purchas
 publish: ""                      # empty = the next free slot of the chain (config.yaml → schedule), or
                                  # privacy_default when the chain is off. Set it only to override:
                                  # private, unlisted, public, or a date like 2026-11-20T02:00:00+01:00
-tags_extra: []
+tags_extra: []                   # extra tags for this beat; they go in before the similar artists
 text_overlay: false              # title/credit on the 16:9 video frame
 zoom: false                      # slow zoom on the 16:9 video
 video_layout: fit                # fit = picture full height, uncropped | fill = cropped to 16:9

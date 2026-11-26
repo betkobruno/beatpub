@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from dataclasses import dataclass, field, fields
 from datetime import date, datetime
 from pathlib import Path
@@ -106,6 +107,45 @@ def find_inputs(folder: Path) -> tuple[Path, Path]:
     if cover is None:
         raise MetaError(f"no cover photo ({', '.join(IMAGE_EXT)}) in {folder}")
     return audio, cover
+
+
+def pool_covers(pool: Path) -> list[Path]:
+    """The pictures waiting in the cover pool, oldest first (by file date, then name)."""
+    if not pool.is_dir():
+        return []
+    images = [p for p in pool.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXT]
+    return sorted(images, key=lambda p: (p.stat().st_mtime_ns, p.name.casefold()))
+
+
+def next_pool_cover(pool: Path, folder: Path, skip: tuple[Path, ...] = ()) -> Path:
+    """The oldest picture in the cover pool (not counting `skip`); MetaError when the pool has none."""
+    waiting = [p for p in pool_covers(pool) if p not in skip]
+    if not waiting:
+        heic = [p for p in pool.iterdir() if p.is_file() and p.suffix.lower() in HEIC_EXT] if pool.is_dir() else []
+        raise MetaError(f"no cover photo in {folder} and the cover pool {pool} is empty — put a JPG or PNG in "
+                        "the beat folder or new photos in the pool" + (f" ({heic[0].name}: {HEIC_HINT})" if heic else ""))
+    return waiting[0]
+
+
+def take_pool_cover(pool: Path, folder: Path) -> Path:
+    """
+    Give a beat folder without a picture the oldest one from the cover pool: copy it into
+    the beat folder, then move the original to <pool>/used/. Returns the copy.
+    """
+    source = next_pool_cover(pool, folder)
+    target = folder / source.name
+    try:
+        shutil.copy2(source, target)
+        used = pool / "used"
+        used.mkdir(exist_ok=True)
+        parked, number = used / source.name, 1
+        while parked.exists():                      # a second IMG_0001.jpg must not replace the first
+            number += 1
+            parked = used / f"{source.stem} ({number}){source.suffix}"
+        shutil.move(str(source), str(parked))
+    except OSError as exc:
+        raise MetaError(f"could not take {source.name} from the cover pool: {exc.strerror or exc}") from None
+    return target
 
 
 def normalize_slug(slug: str) -> str:
@@ -261,12 +301,16 @@ def _merge_names(first: list[str], second: list[str]) -> list[str]:
 
 
 def build_meta(data: Any, audio_stem: str, artist: str, defaults: Defaults | None = None, *,
-               for_draft: bool = False, now: datetime | None = None) -> Meta:
+               for_draft: bool = False, now: datetime | None = None,
+               pair: tuple[str, ...] | list[str] = (), pool: tuple[str, ...] | list[str] = ()) -> Meta:
     """
     Validate the parsed YAML of meta.yaml (None = no file) and resolve every key:
     meta.yaml if present and non-empty → config.defaults (type_beat, similar, mood, free,
     playlist) → the audio file name (title, bpm, key, collabs) → built-in default.
     tags_extra is the exception: the beat's own list is ADDED to config.defaults.tags_extra.
+    `pair` is this beat's turn in the artist rotation: type_beat when meta.yaml has none.
+    `pool` is every artist of the rotation: the ones not in type_beat are the similar
+    artists when meta.yaml has none (config.rotation.similar_from_pool).
     `audio_stem` may be '' (no audio yet). `for_draft` additionally requires title and
     type_beat. Unknown keys become warnings.
     """
@@ -314,13 +358,17 @@ def build_meta(data: Any, audio_stem: str, artist: str, defaults: Defaults | Non
     if not 0 <= video_margin <= 0.4:
         raise MetaError(f"{META_NAME}: video_margin must be between 0 and 0.4 (got {video_margin:g})")
 
+    type_beat = _names(data, "type_beat") or list(pair) or list(defaults.type_beat)
+    in_title = {name.lower() for name in type_beat}
+    from_pool = [name for name in pool if name.lower() not in in_title]
+
     meta = Meta(
         title=_text(data, "title") or parsed["title"],
         bpm=bpm,
         key=_text(data, "key") or parsed["key"],
         collabs=collabs,
-        type_beat=_names(data, "type_beat") or list(defaults.type_beat),
-        similar=_names(data, "similar") or list(defaults.similar),
+        type_beat=type_beat,
+        similar=_names(data, "similar") or from_pool or list(defaults.similar),
         mood=_names(data, "mood") or list(defaults.mood),
         free=_flag(data, "free", defaults.free),
         beatstars_url=_text(data, "beatstars_url"),
@@ -346,25 +394,41 @@ def build_meta(data: Any, audio_stem: str, artist: str, defaults: Defaults | Non
         if not meta.title:
             raise MetaError(f"no title: set `title:` in {META_NAME} or put it in the audio file name")
         if not meta.type_beat:
-            raise MetaError("no type_beat: list at least one artist under `defaults:` in config.yaml "
-                            f"or as `type_beat:` in {META_NAME}, e.g. [\"Dro Kenji\", \"Juice WRLD\"]")
+            raise MetaError("no type_beat: list artist pairs under `rotation:` in config.yaml "
+                            f"or set `type_beat:` in {META_NAME}, e.g. [\"Dro Kenji\", \"Juice WRLD\"]")
     return meta
 
 
-def load_meta(folder: Path, config: Config, *, for_draft: bool = False, now: datetime | None = None) -> Meta:
-    """beats/<slug>/meta.yaml (optional) resolved against config.defaults and the audio file name."""
+def read_meta_file(folder: Path) -> Any:
+    """The parsed YAML of beats/<slug>/meta.yaml; None when there is no file."""
     if not folder.is_dir():
         raise MetaError(f"beat folder not found: {folder}")
     path = folder / META_NAME
-    data: Any = None
-    if path.is_file():
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
-            raise MetaError(f"{path} is not valid YAML: {exc}") from None
+    if not path.is_file():
+        return None
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise MetaError(f"{path} is not valid YAML: {exc}") from None
+
+
+def own_type_beat(folder: Path) -> list[str]:
+    """The artists a beat's own meta.yaml sets (they win over the rotation); [] when it sets none."""
+    data = read_meta_file(folder)
+    return _names(data, "type_beat") if isinstance(data, dict) else []
+
+
+def load_meta(folder: Path, config: Config, *, for_draft: bool = False, now: datetime | None = None,
+              pair: tuple[str, ...] | list[str] = ()) -> Meta:
+    """
+    beats/<slug>/meta.yaml (optional) resolved against config.defaults and the audio file name.
+    `pair` = this beat's artists from the rotation (see rotation.pick_for).
+    """
+    data = read_meta_file(folder)
     audio = find_audio(folder)
+    pool = config.rotation.pool if config.rotation.similar_from_pool else ()
     return build_meta(data, audio.stem if audio else "", config.artist, config.defaults,
-                      for_draft=for_draft, now=now)
+                      for_draft=for_draft, now=now, pair=pair, pool=pool)
 
 
 # ----------------------------------------------------------------------------- `beatpub new`
@@ -379,7 +443,7 @@ def _option(text: str, comment: str) -> str:
 
 
 def meta_yaml_text(title: str, bpm: int, key: str, collabs: list[str],
-                   defaults: Defaults | None = None, source: str = "") -> str:
+                   defaults: Defaults | None = None, source: str = "", rotation: bool = False) -> str:
     """
     The text of a new meta.yaml: only what the audio file name says is written as values;
     the channel defaults and every per-beat option are comments the owner can switch on.
@@ -410,8 +474,10 @@ def meta_yaml_text(title: str, bpm: int, key: str, collabs: list[str],
         "\n".join(name_lines) + "\n",
         "\n",
         "# channel defaults in use (config.yaml → defaults)\n",
-        _option(f"type_beat: {_y(list(d.type_beat))}", "the artists in the title, in order"),
-        _option(f"similar: {_y(list(d.similar))}", "same-lane artists: tags only"),
+        _option(f"type_beat: {_y(list(d.type_beat))}", "the artists in the title, in order"
+                + ("; without this line the beat takes the next pair of config.yaml → rotation" if rotation else "")),
+        _option(f"similar: {_y(list(d.similar))}", "same-lane artists: tags only"
+                + ("; without this line: the other artists of the rotation" if rotation else "")),
         _option(f"mood: {_y(list(d.mood))}", '→ "<mood> type beat" tags'),
         _option(f"free: {_y(d.free)}", "(FREE) in the title and the free hashtags (tags are not affected)"),
         _option(f"playlist: {_y(d.playlist)}", "exact playlist name; empty = config.playlist_default"),

@@ -38,7 +38,8 @@ Do not rename it. The title, BPM, key and co-producers are read from that name.
 name is what you type in every command, so keep it short and without spaces.
 
 **3. Put two files in the folder:** the beat and the cover photo (JPG or PNG, straight from
-the phone is fine).
+the phone is fine). The photo can be left out: the beat then takes the oldest picture from
+the `covers\` folder ([the cover pool](#the-cover-pool)).
 
 **4. If the beat is on BeatStars already,** add its link (see
 [section 3](#3-channel-defaults-and-per-beat-changes)). Without it the description has no
@@ -54,9 +55,9 @@ This does everything in order and tells you which step it is on:
 
 | Step | What happens |
 |---|---|
-| render the video | makes the 1080p video, the tagged MP3 and the thumbnail |
+| render the video | makes the 1080p video, the tagged MP3 and the thumbnail, with your producer tag in the sound |
 | render the Short | picks the best 30 seconds and makes the vertical video |
-| draft | writes the title, description and tags in your channel's style |
+| draft | takes the next artist pair of the rotation and writes the title, description and tags in your channel's style |
 | approve | shows you both drafts and asks **"Approve these drafts for upload?"** |
 | upload the video | uploads, sets the thumbnail, adds it to the playlist |
 | upload the Short | uploads the Short with the link to the video in its description |
@@ -112,7 +113,7 @@ is possible, and loose beats directly in `beats\` keep working as before.
 | File | Rules |
 |---|---|
 | The beat | WAV, MP3, FLAC or AIFF. If there are several, a WAV is taken first. |
-| The cover | JPG, PNG or WEBP. Portrait, landscape or square all work. iPhone HEIC photos do not — export as JPG first. |
+| The cover | JPG, PNG or WEBP. Portrait, landscape or square all work. iPhone HEIC photos do not — export as JPG first. No picture in the folder = one is taken from the cover pool (below). |
 | `meta.yaml` | Optional. Only for a beat that differs from your usual settings. |
 
 ### What the file name tells BeatPub
@@ -143,6 +144,7 @@ If a name has no BPM or key, everything still works; they are just left out.
 | `publish.json` | written after the video is uploaded: its link and what worked |
 | `short_publish.json` | the same for the Short |
 | `short_pick.json` | which part of the beat was chosen for the Short |
+| `pair.json` | which artists this beat's title got (its turn in the rotation). Leave it alone. |
 | `frame.png`, `short_frame.png`, `artwork.jpg` | the pictures the videos and MP3 were made from |
 | `render_state.json`, `draft_state.json` | BeatPub's own notes on what is up to date. Leave them alone. |
 
@@ -151,7 +153,56 @@ beat over — **but not after uploading**: `publish.json` is how BeatPub knows t
 already on YouTube, and without it the next run uploads a second copy. To get disk space
 back after uploading, use `beatpub clean` instead; it deletes only what is safe to delete.
 
-In the main folder, `published.csv` lists everything that was uploaded (opens in Excel).
+In the main folder, `published.csv` lists everything that was uploaded (opens in Excel),
+with the artist pair of each upload in the `artist_pair` column.
+
+### The producer tag
+
+Your tag (`assets\tag.wav`) is laid over the beat in everything BeatPub renders. The beat
+file you exported is never changed; the tag only exists in the files in `out\`.
+
+```yaml
+tag:
+  file: assets/tag.wav
+  at_start: true               # a tag right at 0:00
+  every_seconds: 30            # then one every 30 seconds
+  gain_db: -3                  # volume: 0 = as loud as the file, -6 = half as loud
+  apply_to: [video, short, mp3]
+```
+
+- In the **video and the MP3** the tag plays at 0:00, 0:30, 1:00 and so on. A tag that would
+  not finish before the beat ends is left out, so the last one never gets cut off.
+- The **Short** always opens with the tag, then repeats it every 30 seconds counted from the
+  start of the clip. A 30-second Short therefore has exactly one, at its start.
+- The render prints where they went: `tag: tag.wav at 0:00, 0:30, 1:00  (-3 dB)`.
+- `apply_to` lists what gets the tag. Take `mp3` out to keep `beat.mp3` clean for artists.
+  `file: ""` switches the tag off everywhere.
+- The tag is added on top of the beat at the volume you set; the beat itself is not turned
+  down. If the tag is too loud or too quiet, change `gain_db` and run the beat again — only
+  beats that are not uploaded yet are rendered again.
+- With the tag in the MP3, an MP3 you exported is encoded a second time (a WAV export avoids
+  that).
+
+### The cover pool
+
+Put a stack of cover photos in `covers\` once, and beats no longer need their own:
+
+```yaml
+covers:
+  folder: covers
+```
+
+When a beat folder has a beat but **no picture**, the render takes the **oldest** photo in
+`covers\` (by the file's date), copies it into the beat folder and moves the original to
+`covers\used\`, so no photo is used twice. From then on that photo is the beat's cover, as
+if you had put it there yourself.
+
+- A beat folder that already has a picture never touches the pool.
+- To choose the photo for one beat, just put it in the beat folder as before.
+- When the pool is empty, the render stops with `the cover pool … is empty` and nothing is
+  made. Add photos to `covers\` (or one to the beat folder) and run again.
+- `beatpub doctor` shows how many photos are waiting. `--dry-run` says which photo a beat
+  would take and moves nothing.
 
 ---
 
@@ -162,15 +213,55 @@ in the main folder.
 
 ```yaml
 defaults:
-  type_beat: ["Dro Kenji", "Juice WRLD"]           # the artists in the title
-  similar: ["Shaun Sloan", "Polo G", "Lil Durk"]   # more artists, for tags only
-  mood: ["melodic"]                                # "melodic type beat" tags
-  free: true                                       # (FREE) in the title
+  mood: ["melodic", "pain"]      # "melodic type beat", "pain type beat" tags
+  free: true                     # (FREE) in the title
 ```
 
 Change a line there and every future beat follows it. Also in `config.yaml`: your store
 link ("My other Beats:"), the IG line, the playlist name (`playlist_default` — change it
 when you start a 2026 playlist) and how many hours after the video the Short goes public.
+
+### The artist rotation
+
+The artists in the title are not the same for every beat; they rotate:
+
+```yaml
+rotation:
+  pairs:
+    - ["Dro Kenji", "Juice WRLD"]
+    - ["Shaun Sloan", "Dro Kenji"]
+    - ["Juice WRLD", "Lil Tjay"]
+    # … eight pairs
+  similar_from_pool: true
+```
+
+- **Each new draft takes the next pair**, top to bottom, then starts again at the top. The
+  first beat is "… | Dro Kenji x Juice WRLD Vibes", the second "… | Shaun Sloan x Dro Kenji
+  Vibes", the ninth is Dro Kenji x Juice WRLD again. The draft step prints it:
+  `artists: Shaun Sloan x Dro Kenji  (pair 2 of 8 in the rotation)`.
+- What counts is how many beats have taken a pair so far — drafts and uploads together. A
+  beat keeps its pair: writing its draft again (`--force`) does not move it on.
+- **A beat with its own `type_beat:` line in `meta.yaml` uses those artists** and does not
+  use up a pair; the next beat gets the pair that was due.
+- `similar_from_pool: true`: the artists of the list that are *not* in this beat's title
+  become "… type beat" search tags — but only in the space that is left (see below).
+- Edit the list any time: add, remove or reorder pairs. Beats that are already drafted keep
+  what they have.
+- `beatpub queue` shows each beat's artists and which pair the next new draft gets;
+  `beatpub stats` has a "By artist pair" table, so you can see which pairs bring views.
+
+### The tags
+
+YouTube allows 500 characters of tags. They are filled in this order, most important first:
+
+1. the artists in the title — "dro kenji type beat", "dro kenji beats", "free dro kenji type beat"
+2. the moods — "melodic type beat", "free melodic type beat", "pain type beat", …
+3. the channel's standard tags — "type beat", "free for profit type beat", "beats", … "rap"
+4. the beat's own `tags_extra`, if it has any
+5. the similar artists — "polo g type beat", … one by one, as long as one still fits
+
+With two artists and two moods, steps 1–3 use about 470 characters, so one or two similar
+artists get in. The lists themselves are in `templates\tags.yaml`.
 
 **When one beat is different,** it gets its own `meta.yaml` in its folder. The easy way:
 
@@ -213,14 +304,14 @@ The "free …" search tags stay in either way — that is how the channel is fou
 | Setting | What it does |
 |---|---|
 | `title`, `bpm`, `key`, `collabs` | Only if the file name is wrong or unusual. |
-| `type_beat` | Artists in the title, in order. |
-| `similar` | Similar artists; tags only. |
+| `type_beat` | Artists in the title, in order, instead of the rotation's next pair. |
+| `similar` | Similar artists; tags only. Usual: the other artists of the rotation. |
 | `mood` | Mood words; tags only. |
 | `free` | `false` removes (FREE) and the free hashtags. |
 | `beatstars_url` | This beat's link → the "Purchase:" line. |
 | `playlist` | A different playlist, by its exact name on the channel. |
 | `publish` | When and how the video goes out, instead of the next free slot — see [Scheduling](#4-scheduling). |
-| `tags_extra` | Extra tags for this beat, added to the usual ones. |
+| `tags_extra` | Extra tags for this beat, added after the usual ones (before the similar artists). |
 | `text_overlay` | `true` writes the title and credit on the video picture. |
 | `zoom` | `true` adds a slow zoom to the video (rendering takes longer). |
 | `video_layout` | `fit` shows the whole photo on a blurred background (usual); `fill` crops it to fill the screen. |
@@ -275,8 +366,8 @@ day: a slot on Friday means the night from Thursday to Friday.)
 beatpub queue
 ```
 
-Lists every beat folder (month folders included) with its date, time and how far it is,
-sorted by date:
+Lists every beat folder (month folders included) with its date, time, artists and how far
+it is, sorted by date. Under the table it says which artist pair the next new draft gets.
 
 | Status | Meaning |
 |---|---|
@@ -372,6 +463,8 @@ all other settings switched off. Only needed when a beat is different from usual
 
 ### `beatpub render <folder>` — the video, MP3 and thumbnail
 
+Takes a picture from the cover pool if the folder has none, and mixes the producer tag in.
+
 | Option | What it does |
 |---|---|
 | `--preset veryfast` | Faster rendering. Usual is `medium`: about 1–3 minutes for a 3-minute beat. |
@@ -388,8 +481,9 @@ beatpub short render tuesday-night --force
 
 ### `beatpub draft <folder>` — title, description, tags
 
-Writes `out\draft.yaml` and `out\short_draft.yaml` and shows them, with the character counts
-YouTube limits (title 100, tags 500).
+Takes the beat's artist pair from the rotation, writes `out\draft.yaml` and
+`out\short_draft.yaml` and shows them, with the character counts YouTube limits (title 100,
+tags 500).
 
 | Option | What it does |
 |---|---|
@@ -482,7 +576,9 @@ or get it back later with `beatpub render <folder> --force` (that does not uploa
 ### `beatpub stats` — how the uploads are doing
 
 Views, likes and comments of everything BeatPub uploaded: one table for videos, one for
-Shorts, best first. Also saved as `stats.csv`. The numbers are totals since upload.
+Shorts, best first, and one **by artist pair** (videos, views, views per video, and the
+same pair's Shorts) — best pair first. Also saved as `stats.csv`. The numbers are totals
+since upload. Uploads from before the rotation have no pair and are not in that table.
 
 | Option | What it does |
 |---|---|
@@ -511,7 +607,8 @@ Opens the browser once so you can allow BeatPub to use your channel.
 
 ### `beatpub doctor` — is everything in place?
 
-Checks Python, ffmpeg, `config.yaml`, the Google file and the login, one line each.
+Checks Python, ffmpeg, `config.yaml`, the producer tag file, the cover pool (how many
+photos are waiting), the Google file and the login, one line each.
 The first thing to run when something seems off.
 
 ---
@@ -586,6 +683,9 @@ it, run the same command again; finished steps are skipped. The common ones:
 | `ffmpeg not found` | Install it (`winget install -e --id Gyan.FFmpeg`), close and reopen VS Code. |
 | `beat folder not found` | The name after the command must be the folder name under `beats\`, exactly — with the month folder in front if it is in one: `2027-01/02-tuesday-night`. |
 | `no audio file` / `no cover photo` | Put the beat / a JPG or PNG in the folder. |
+| `the cover pool … is empty` | The beat has no picture and `covers\` has none left. Put photos in `covers\`, or one in the beat folder. |
+| `the producer tag … was not found` | `assets\tag.wav` is missing. Put it back, or set `file: ""` under `tag:` in `config.yaml` to render without a tag. |
+| `no type_beat` | Neither `rotation:` in `config.yaml` nor the beat's `meta.yaml` names artists. |
 | mentions `HEIC` | The cover is an iPhone HEIC file. Export it as JPG and use that. |
 | `… is not approved` | Run `beatpub approve <folder>`. |
 | `… is in the past` | The `publish:` date or the beat's slot has passed. Change the date if you set one, then `beatpub draft <folder> --force`. |

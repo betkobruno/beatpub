@@ -18,12 +18,13 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeR
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, drafting, log, schedule, youtube
+from . import __version__, audiotag, drafting, log, rotation, schedule, youtube
 from .youtube import YouTubeError
 from .config import Config, ConfigError, find_root, load_config
 from .drafting import DRAFT_NAME, SHORT_DRAFT_NAME, Draft, DraftError
 from .meta import (META_NAME, Meta, MetaError, beat_dir, collabs_from_handles, credit_line, find_audio,
-                   find_cover, load_meta, meta_yaml_text, normalize_slug, parse_beat_name)
+                   find_cover, load_meta, meta_yaml_text, next_pool_cover, normalize_slug, parse_beat_name,
+                   pool_covers, take_pool_cover)
 from .render import FFMPEG_HINT, RenderError, render_beat
 from .short import render_short
 
@@ -113,6 +114,18 @@ def doctor() -> None:
         rows.append(("ok" if beats.is_dir() else "warn", "beats folder",
                      f"{count} beat folder(s) in {beats}" if beats.is_dir() else f"{beats} does not exist yet"))
 
+        if config.tag_path:
+            t = config.tag
+            found = config.tag_path.is_file()
+            rows.append(("ok" if found else "FAIL", "producer tag",
+                         f"{t.file} · {'at 0:00 and ' if t.at_start else ''}every {t.every_seconds:g} s at "
+                         f"{t.gain_db:+g} dB · on {', '.join(t.apply_to) or 'nothing'}" if found else
+                         f"{config.tag_path} not found — put the tag there or empty `file:` under `tag:` in config.yaml"))
+        if config.covers_dir:
+            waiting = len(pool_covers(config.covers_dir))
+            rows.append(("ok", "cover pool", f"{waiting} photo(s) waiting in {config.covers_dir}" + (
+                "" if waiting else " — until you add some, every beat folder needs its own picture")))
+
         ok, detail = secret_status(config.client_secret_path, ("installed", "web"))
         if not ok and detail == "missing":
             stray = sorted(p.name for p in config.root.glob("client_secret*.json*") if p.name != "client_secret.json")
@@ -167,7 +180,8 @@ def new(
     collabs = collabs_from_handles(parsed["handles"], config.artist)
     beat_title = title.strip() or parsed["title"]
     path.write_text(meta_yaml_text(beat_title, parsed["bpm"], parsed["key"], collabs, config.defaults,
-                                   source=audio.name if audio else ""), encoding="utf-8", newline="\n")
+                                   source=audio.name if audio else "", rotation=bool(config.rotation.pairs)),
+                    encoding="utf-8", newline="\n")
 
     if created:
         console.print(f"created folder {folder}")
@@ -181,23 +195,36 @@ def new(
     else:
         console.print("  no audio file in the folder yet — drop the beat in (keep its usual name); "
                       "title, BPM, key and @handles are read from the name")
-    console.print(f"  cover   {cover.name}" if cover else "  cover   none yet — add a JPG or PNG", markup=False)
+    console.print(f"  cover   {cover.name}" if cover else "  cover   none yet — add a JPG or PNG"
+                  + (f" (or the render takes the oldest one from {config.covers.folder})" if config.covers_dir else ""),
+                  markup=False)
     d = config.defaults
-    if d.type_beat:
+    if config.rotation.pairs:
+        say(f"  artists: the next pair of the rotation in config.yaml, taken when the draft is written"
+            f"{' · free' if d.free else ''}{' · ' + ', '.join(d.mood) if d.mood else ''}")
+        say(f"next: beatpub render {slug}   (edit meta.yaml only if this beat is different)")
+    elif d.type_beat:
         say(f"  from config.yaml defaults: {' x '.join(d.type_beat)} type beat"
             f"{' · free' if d.free else ''}{' · ' + ', '.join(d.mood) if d.mood else ''}")
         say(f"next: beatpub render {slug}   (edit meta.yaml only if this beat is different)")
     else:
-        say("next: set type_beat under defaults: in config.yaml (or in this meta.yaml)")
+        say("next: list artist pairs under rotation: in config.yaml (or set type_beat in this meta.yaml)")
 
 
 # ----------------------------------------------------------------------------- render
+def beat_pick(config: Config, slug: str, folder: Path) -> rotation.Pick:
+    """The beat's title artists: its own type_beat, the pair it holds, or the next one of the rotation."""
+    if not folder.is_dir():
+        raise MetaError(f"beat folder not found: {folder}")
+    return rotation.pick_for(config, slug, folder, also=_batch["rotated"])
+
+
 def load_beat(slug: str, for_draft: bool = False) -> tuple[Config, Path, Meta]:
     """Config + beat folder + resolved meta, with warnings and a one-line summary printed."""
     config = get_config()
     try:
         folder = beat_dir(config.beats_dir, slug)
-        meta = load_meta(folder, config, for_draft=for_draft)
+        meta = load_meta(folder, config, for_draft=for_draft, pair=beat_pick(config, slug, folder).artists)
     except MetaError as exc:
         raise fail(str(exc)) from None
     if _announce[0]:
@@ -223,7 +250,9 @@ class Declined(typer.Exit):
 
 # The --folder batch being worked through: its beats, the day each one's video draft holds so far
 # (handed out in this run, or in a draft that is being kept), and whether the kept ones were looked up.
-_batch: dict = {"slugs": (), "days": {}, "looked": False}
+# In a dry run nothing is written, so it also notes who took a pair of the artist rotation and which
+# picture of the cover pool each beat would get.
+_batch: dict = {"slugs": (), "days": {}, "looked": False, "rotated": set(), "covers": {}}
 
 
 def interactive() -> bool:
@@ -244,7 +273,7 @@ def batch_days(config: Config, slug: str, ai: bool, force: bool) -> tuple:
         for other in _batch["slugs"] if not force else ():
             try:
                 folder = beat_dir(config.beats_dir, other)
-                meta = load_meta(folder, config, for_draft=True)
+                meta = load_meta(folder, config, for_draft=True, pair=beat_pick(config, other, folder).artists)
                 names = tuple(path.name for path, _ in draft_files(folder, meta, config))
                 fingerprint = drafting.inputs_fingerprint(meta, config, templates, ai)
                 if drafting.draft_status(folder / "out", fingerprint, names) in ("current", "edited"):
@@ -293,7 +322,7 @@ def each_beat(slug: str, folder: str, action, *, no_short: bool = False) -> None
     except ValueError as exc:
         raise fail(str(exc)) from None
     total, done, skipped, declined = len(beats), 0, 0, []
-    _batch.update(slugs=tuple(s for s, _ in beats), days={}, looked=False)
+    _batch.update(slugs=tuple(s for s, _ in beats), days={}, looked=False, rotated=set(), covers={})
     try:
         for number, (beat_slug, path) in enumerate(beats, 1):
             console.rule(Text(f"{beat_slug}  ({number}/{total})", style="bold"), align="left", style="cyan")
@@ -313,7 +342,7 @@ def each_beat(slug: str, folder: str, action, *, no_short: bool = False) -> None
                         "command again — it continues here; finished beats are skipped.")
                 raise
     finally:
-        _batch.update(slugs=(), days={}, looked=False)
+        _batch.update(slugs=(), days={}, looked=False, rotated=set(), covers={})
     console.rule(style="cyan")
     say(f"{folder}: {done} done, {skipped} already uploaded" + (f", {len(declined)} not approved" if declined else "")
         + f" — {total} beats")
@@ -334,10 +363,32 @@ def render(
     each_beat(slug, folder, lambda s: render_one(s, force=force, preset=preset, dry_run=dry_run))
 
 
+def pool_cover(config: Config, slug: str, folder: Path, dry_run: bool) -> Path | None:
+    """
+    A beat folder with a beat but no picture takes the oldest one from the cover pool: it is
+    copied into the beat folder and the original moves to <pool>/used. A dry run moves
+    nothing and returns the pool picture the render would use (otherwise None).
+    """
+    pool = config.covers_dir
+    if pool is None or not folder.is_dir() or find_audio(folder) is None or find_cover(folder) is not None:
+        return None                            # no pool, or nothing to do; the render reports a missing beat itself
+    if dry_run:
+        promised = tuple(path for other, path in _batch["covers"].items() if other != slug)
+        source = _batch["covers"][slug] = next_pool_cover(pool, folder, skip=promised)
+        say(f"cover: would take {source.name} from the cover pool ({pool.name})")
+        return source
+    taken = take_pool_cover(pool, folder)
+    say(f"cover: took {taken.name} from the cover pool — {len(pool_covers(pool))} left in {pool.name}, "
+        f"the original is in {pool.name}/used")
+    return None
+
+
 def render_one(slug: str, *, force: bool = False, preset: str = "medium", dry_run: bool = False) -> None:
     config, folder, meta = load_beat(slug)
     try:
-        render_beat(folder, meta, config.artist, force=force, dry_run=dry_run, preset=preset, say=say)
+        render_beat(folder, meta, config.artist, force=force, dry_run=dry_run, preset=preset, say=say,
+                    tag_video=audiotag.spec_for(config, "video"), tag_mp3=audiotag.spec_for(config, "mp3"),
+                    cover=pool_cover(config, slug, folder, dry_run))
     except (MetaError, RenderError) as exc:
         raise fail(str(exc), getattr(exc, "code", 1)) from None
 
@@ -363,7 +414,8 @@ def short_render_one(slug: str, *, force: bool = False, preset: str = "medium", 
         say("shorts.enabled is false in config.yaml — no Shorts are made")
         return
     try:
-        render_short(folder, meta, config.artist, force=force, dry_run=dry_run, preset=preset, say=say)
+        render_short(folder, meta, config.artist, force=force, dry_run=dry_run, preset=preset, say=say,
+                     tag=audiotag.spec_for(config, "short"), cover=pool_cover(config, slug, folder, dry_run))
     except (MetaError, RenderError) as exc:
         raise fail(str(exc), getattr(exc, "code", 1)) from None
 
@@ -424,6 +476,14 @@ def make_drafts(slug: str, *, ai: bool = False, force: bool = False, dry_run: bo
     """The `draft` step. Returns the drafts as they now stand (video first, then the Short if there is one)."""
     config, folder, meta = load_beat(slug, for_draft=True)
     templates, out = config.root / "templates", folder / "out"
+    try:
+        pick = beat_pick(config, slug, folder)
+    except MetaError as exc:
+        raise fail(str(exc)) from None
+    if config.rotation.pairs:
+        say(f"artists: {' x '.join(meta.type_beat)}  " + (
+            f"(pair {pick.index + 1} of {len(config.rotation.pairs)} in the rotation)" if pick.source == "rotation"
+            else "(type_beat in meta.yaml — this beat does not use up a pair of the rotation)"))
     files = draft_files(folder, meta, config)
     names = tuple(path.name for path, _ in files)
     notes = slot_notes(meta, config)
@@ -453,6 +513,8 @@ def make_drafts(slug: str, *, ai: bool = False, force: bool = False, dry_run: bo
             config, slug, reserved=batch_days(config, slug, ai, force))
         video, short = drafting.build_drafts(meta, config, templates, slot=slot)
         reserve(video)
+        if pick.source == "rotation" and _batch["slugs"]:
+            _batch["rotated"].add(slug)
         if ai:
             reason = drafting.ai_unavailable(config)
             if reason:
@@ -481,6 +543,7 @@ def make_drafts(slug: str, *, ai: bool = False, force: bool = False, dry_run: bo
         if dry_run:
             say("dry run — nothing written")
             return drafts
+        rotation.write_pick(folder, pick)                  # from now on this beat holds its turn of the rotation
         drafting.save_state(out, fingerprint, names)
     except DraftError as exc:
         raise fail(str(exc)) from None
@@ -720,6 +783,11 @@ def do_upload(kind: str, slug: str, *, yes: bool, dry_run: bool, force: bool, no
         "publishAt": actual.get("publishAt") or "", "requestedPublishAt": item.publish_at,
         "uploadedAt": log.now_iso(), "thumbnail_ok": False, "playlist_ok": None, "playlist": item.playlist,
     }
+    try:
+        pick = rotation.logged_pick(folder)
+    except MetaError:
+        pick = rotation.Pick()
+    record.update({"artist_pair": pick.label, "pair_from": pick.source})
     if is_short:
         record.update({"linked_video": linked, "hook_text": meta.hook_text, "short_layout": meta.short_layout})
     log.write_publish(record_path, record)                 # first thing: a second run must not upload it again
@@ -950,6 +1018,16 @@ def clean(
         raise typer.Exit(1)
 
 
+def queue_artists(config: Config, slug: str) -> str:
+    """The title artists a drafted or uploaded beat has; '' while it has no draft yet."""
+    try:
+        folder = beat_dir(config.beats_dir, slug)
+        record = log.read_publish(folder / "out" / log.PUBLISH_JSON) or {}
+        return str(record.get("artist_pair") or "") or rotation.logged_pick(folder).label
+    except MetaError:
+        return ""
+
+
 @app.command()
 def queue() -> None:
     """Every beat folder with its publish date and status, sorted by date; flags duplicates and gaps."""
@@ -959,7 +1037,7 @@ def queue() -> None:
         say(f"no beat folders in {config.beats_dir}")
         return
     table = Table(title="Queue — sorted by publish date", title_justify="left")
-    for name in ("date", "time", "beat", "status", "title", "check"):
+    for name in ("date", "time", "beat", "status", "artists", "title", "check"):
         table.add_column(name, overflow="fold")
     colors = {"uploaded": "green", "approved": "cyan", "drafted": "yellow"}
     for entry in entries:
@@ -970,12 +1048,16 @@ def queue() -> None:
         else:
             day, clock = "—", ""
         table.add_row(day, clock, Text(entry.slug), Text(entry.status, style=colors.get(entry.status, "")),
-                      Text(entry.title), Text("; ".join(entry.flags), style="red"))
+                      Text(queue_artists(config, entry.slug)), Text(entry.title),
+                      Text("; ".join(entry.flags), style="red"))
     console.print(table)
     flagged = sum(1 for entry in entries if entry.flags)
     s = config.schedule
     say(f"chain: one video every {s.every_days} day{'s' if s.every_days != 1 else ''} at {s.time}"
         + ("" if s.enabled else "  (schedule.enabled is false in config.yaml — no slots are assigned)"))
+    if config.rotation.pairs:
+        upcoming = rotation.pick_for(config, "", config.beats_dir)
+        say(f"rotation: {len(config.rotation.pairs)} artist pairs — the next new draft gets {upcoming.label}")
     if flagged:
         say(f"{flagged} beat(s) break the chain — `beatpub draft <folder> --force` gives a beat the next free slot")
     elif any(entry.when for entry in entries):
@@ -1025,6 +1107,16 @@ def stats(
             cells.append(line["uploadedAt"][:10])
             cells += [line["short_layout"], Text(line["hook_text"])] if is_short else []
             table.add_row(*cells)
+        console.print(table)
+    pairs = log.pair_rows(lines)
+    if pairs:
+        table = Table(title="By artist pair — sorted by views per video", title_justify="left")
+        for name, justify in (("artists", "left"), ("videos", "right"), ("views", "right"), ("per video", "right"),
+                              ("likes", "right"), ("comments", "right"), ("shorts", "right"), ("short views", "right")):
+            table.add_column(name, justify=justify, overflow="fold")
+        for row in pairs:
+            table.add_row(Text(row["pair"]), str(row["videos"]), f"{row['views']:,}", f"{row['avg_views']:,}",
+                          f"{row['likes']:,}", f"{row['comments']:,}", str(row["shorts"]), f"{row['short_views']:,}")
         console.print(table)
     missing = sum(1 for line in lines if not line["found"])
     if missing:

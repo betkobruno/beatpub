@@ -37,6 +37,33 @@ def write_wav(path: Path, seconds: float = 60.0, sr: int = 44100, channels: int 
     return path
 
 
+TAG_HZ = 3000.0          # nothing in the fixture beat is near it, so the tag can be found again
+TAG_SECONDS = 1.0
+
+
+def write_tag(path: Path, seconds: float = TAG_SECONDS, sr: int = 44100) -> Path:
+    """A stand-in producer tag: a 3 kHz tone burst, stereo 16-bit."""
+    t = np.arange(int(seconds * sr)) / sr
+    pcm = (0.5 * np.sin(2 * np.pi * TAG_HZ * t) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(sr)
+        wav.writeframes(np.repeat(pcm[:, None], 2, axis=1).tobytes())
+    return path
+
+
+def tag_onsets(samples: np.ndarray, sr: int, frame: float = 0.05) -> list[float]:
+    """Where the 3 kHz tag starts in a mono signal, in seconds (to one 50 ms frame)."""
+    hop = int(sr * frame)
+    frames = samples[: len(samples) // hop * hop].reshape(-1, hop)
+    spectrum = np.abs(np.fft.rfft(frames * np.hanning(hop), axis=1)) / (hop / 4)
+    freqs = np.fft.rfftfreq(hop, 1 / sr)
+    band = spectrum[:, (freqs > TAG_HZ - 150) & (freqs < TAG_HZ + 150)].max(axis=1)
+    on = band > 0.05
+    return [round(i * frame, 2) for i in range(len(on)) if on[i] and (i == 0 or not on[i - 1])]
+
+
 def cover_image(size: tuple[int, int] = (1200, 1600), mode: str = "RGB") -> Image.Image:
     """A portrait picture with some structure (gradient + shapes), like a phone photo."""
     w, h = size

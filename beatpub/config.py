@@ -50,6 +50,49 @@ class Defaults:
 
 
 @dataclass(frozen=True)
+class RotationConfig:
+    """Artist rotation: each new draft takes the next pair, round-robin."""
+    pairs: tuple[tuple[str, ...], ...] = ()
+    similar_from_pool: bool = False
+
+    @property
+    def pool(self) -> tuple[str, ...]:
+        """Every artist of the rotation once, in order of first appearance."""
+        seen: dict[str, str] = {}
+        for pair in self.pairs:
+            for name in pair:
+                seen.setdefault(name.lower(), name)
+        return tuple(seen.values())
+
+
+TAG_OUTPUTS = ("video", "short", "mp3")
+
+
+@dataclass(frozen=True)
+class TagConfig:
+    """The producer tag (a short audio file) mixed over the beat in the rendered outputs."""
+    file: str = ""                    # relative to the project folder; empty = no tag
+    at_start: bool = True
+    every_seconds: float = 30.0
+    gain_db: float = -3.0
+    apply_to: tuple[str, ...] = TAG_OUTPUTS
+
+
+@dataclass(frozen=True)
+class CoversConfig:
+    """The cover pool: a beat folder without a picture takes the oldest one from here."""
+    folder: str = ""                  # relative to the project folder; empty = no pool
+
+
+@dataclass(frozen=True)
+class ReportConfig:
+    """Settings for a mailed report. Read and validated only — nothing uses them yet."""
+    email_to: str = ""
+    smtp_user: str = ""
+    days: int = 7
+
+
+@dataclass(frozen=True)
 class Config:
     root: Path
     artist: str
@@ -66,6 +109,10 @@ class Config:
     defaults: Defaults = field(default_factory=Defaults)
     shorts: ShortsConfig = field(default_factory=ShortsConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    rotation: RotationConfig = field(default_factory=RotationConfig)
+    tag: TagConfig = field(default_factory=TagConfig)
+    covers: CoversConfig = field(default_factory=CoversConfig)
+    report: ReportConfig = field(default_factory=ReportConfig)
     warnings: tuple[str, ...] = ()
 
     @property
@@ -79,6 +126,16 @@ class Config:
     @property
     def token_path(self) -> Path:
         return self.root / "token.json"
+
+    @property
+    def tag_path(self) -> Path | None:
+        """The producer tag file, or None when no tag is configured."""
+        return self.root / self.tag.file if self.tag.file else None
+
+    @property
+    def covers_dir(self) -> Path | None:
+        """The cover pool folder, or None when there is no pool."""
+        return self.root / self.covers.folder if self.covers.folder else None
 
 
 def find_root(start: Path | None = None) -> Path:
@@ -164,6 +221,53 @@ def parse_schedule(raw: Any) -> tuple[ScheduleConfig, list[str]]:
                           time=f"{int(match[1]):02d}:{match[2]}", every_days=every), warnings
 
 
+def _block(data: dict[str, Any], key: str, kind: type) -> tuple[dict[str, Any], list[str]]:
+    """A nested `key:` block of config.yaml and the warnings for keys it does not know."""
+    raw = data.get(key)
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{CONFIG_NAME}: {key} must be a block of indented `key: value` lines")
+    known = {f.name for f in fields(kind)}
+    return raw, [f"{CONFIG_NAME}: unknown key '{key}.{k}' (ignored)" for k in raw if k not in known]
+
+
+def parse_rotation(data: dict[str, Any]) -> tuple[RotationConfig, list[str]]:
+    raw, warnings = _block(data, "rotation", RotationConfig)
+    pairs_raw = raw.get("pairs") or []
+    example = 'rotation.pairs must be a list of artist lists like [["Dro Kenji", "Juice WRLD"], ["Polo G", "Lil Durk"]]'
+    if not isinstance(pairs_raw, list):
+        raise ConfigError(f"{CONFIG_NAME}: {example}")
+    pairs = []
+    for item in pairs_raw:
+        if not isinstance(item, list):
+            raise ConfigError(f"{CONFIG_NAME}: {example}")
+        names = _names({"pairs": item}, "pairs", "rotation.")
+        if not names:
+            raise ConfigError(f"{CONFIG_NAME}: rotation.pairs has an empty entry")
+        pairs.append(names)
+    return RotationConfig(pairs=tuple(pairs),
+                          similar_from_pool=_typed(raw, "similar_from_pool", bool, False, "rotation.")), warnings
+
+
+def parse_tag(data: dict[str, Any]) -> tuple[TagConfig, list[str]]:
+    raw, warnings = _block(data, "tag", TagConfig)
+    every = float(_typed(raw, "every_seconds", (int, float), 30.0, "tag."))
+    if every <= 0:
+        raise ConfigError(f"{CONFIG_NAME}: tag.every_seconds must be more than 0")
+    gain = float(_typed(raw, "gain_db", (int, float), -3.0, "tag."))
+    if not -60 <= gain <= 12:
+        raise ConfigError(f"{CONFIG_NAME}: tag.gain_db must be between -60 and 12 (got {gain:g})")
+    apply_to = _names(raw, "apply_to", "tag.") if "apply_to" in raw else TAG_OUTPUTS
+    apply_to = tuple(name.lower() for name in apply_to)
+    unknown = [name for name in apply_to if name not in TAG_OUTPUTS]
+    if unknown:
+        raise ConfigError(f"{CONFIG_NAME}: tag.apply_to may list {', '.join(TAG_OUTPUTS)} (got {', '.join(unknown)})")
+    return TagConfig(file=str(_typed(raw, "file", str, "", "tag.")).strip(),
+                     at_start=_typed(raw, "at_start", bool, True, "tag."),
+                     every_seconds=every, gain_db=gain, apply_to=apply_to), warnings
+
+
 def parse_config(data: Any, root: Path) -> Config:
     """Validate the parsed YAML of config.yaml. Unknown keys become warnings, not errors."""
     if not isinstance(data, dict):
@@ -203,6 +307,19 @@ def parse_config(data: Any, root: Path) -> Config:
         publish_offset_hours=offset,
     )
 
+    rotation, rotation_warnings = parse_rotation(data)
+    tag, tag_warnings = parse_tag(data)
+    raw_covers, covers_warnings = _block(data, "covers", CoversConfig)
+    covers = CoversConfig(folder=str(_typed(raw_covers, "folder", str, "", "covers.")).strip())
+    raw_report, report_warnings = _block(data, "report", ReportConfig)
+    report_days = _typed(raw_report, "days", int, 7, "report.")
+    if report_days < 1:
+        raise ConfigError(f"{CONFIG_NAME}: report.days must be 1 or more")
+    report = ReportConfig(email_to=str(_typed(raw_report, "email_to", str, "", "report.")).strip(),
+                          smtp_user=str(_typed(raw_report, "smtp_user", str, "", "report.")).strip(),
+                          days=report_days)
+    warnings += rotation_warnings + tag_warnings + covers_warnings + report_warnings
+
     category = data.get("category_id", "10")              # `category_id: 10` without quotes is fine too
     if isinstance(category, bool) or not str(category).strip().isdigit():
         raise ConfigError(f"{CONFIG_NAME}: category_id must be a number like \"10\" (got {category!r})")
@@ -223,6 +340,10 @@ def parse_config(data: Any, root: Path) -> Config:
         defaults=defaults,
         shorts=shorts,
         schedule=schedule,
+        rotation=rotation,
+        tag=tag,
+        covers=covers,
+        report=report,
         warnings=tuple(warnings),
     )
 

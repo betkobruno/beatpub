@@ -9,11 +9,14 @@ import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from .meta import Meta, credit_line, find_inputs
+from .meta import AUDIO_EXT, Meta, MetaError, credit_line, find_audio, find_inputs
+
+if TYPE_CHECKING:
+    from .audiotag import TagSpec
 
 Say = Callable[[str], None]
 
@@ -23,6 +26,7 @@ THUMB_MAX_BYTES = 2 * 1024 * 1024  # YouTube limit for custom thumbnails
 ARTWORK_MAX_PX = 1400              # embedded MP3 artwork is resized to fit this
 STATE_NAME = "render_state.json"   # what the outputs in out/ were made from (for skipping)
 VIDEO_OUTPUTS = ("frame.png", "thumb.jpg", "artwork.jpg", "video.mp4", "beat.mp3")
+TAG_TRACK = "tag_track.wav"        # the producer-tag track; only exists while rendering
 
 FFMPEG_HINT = ("install ffmpeg with `winget install -e --id Gyan.FFmpeg` (Windows) or "
                "`brew install ffmpeg` (macOS), then reopen the terminal")
@@ -122,6 +126,16 @@ def load_cover(path: Path) -> Image.Image:
         return img.convert("RGB")
     except OSError as exc:
         raise RenderError(f"could not open the cover {path.name}: {exc}") from None
+
+
+def find_inputs_audio(folder: Path) -> Path:
+    """The beat's audio file alone (the cover comes from somewhere else)."""
+    if not folder.is_dir():
+        raise MetaError(f"beat folder not found: {folder}")
+    audio = find_audio(folder)
+    if audio is None:
+        raise MetaError(f"no audio file ({', '.join(AUDIO_EXT)}) in {folder}")
+    return audio
 
 
 # ----------------------------------------------------------------------------- skipping finished work
@@ -248,8 +262,15 @@ def frame_text(meta: Meta, artist: str) -> dict | None:
 
 # ----------------------------------------------------------------------------- video
 def video_command(frame: Path, audio: Path, video: Path, duration: float, *, zoom: bool = False,
-                  fps: int = 30, crf: int = 20, preset: str = "medium", audio_bitrate: str = "384k") -> list[str]:
+                  fps: int = 30, crf: int = 20, preset: str = "medium", audio_bitrate: str = "384k",
+                  tag_track: Path | None = None) -> list[str]:
+    """`tag_track` (optional) = the producer-tag track, mixed over the beat with amix."""
+    from .audiotag import mix_filter
+
     total_frames = int(round(duration * fps))
+    tag_input = ["-i", str(tag_track)] if tag_track else []
+    tag_mix = mix_filter("[1:a]", "[2:a]") + "[a]" if tag_track else ""
+    audio_map = "[a]" if tag_track else "1:a"
     common_out = [
         "-c:v", "libx264", "-preset", preset, "-tune", "stillimage", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-r", str(fps),
@@ -261,28 +282,50 @@ def video_command(frame: Path, audio: Path, video: Path, duration: float, *, zoo
         # one input frame → zoompan generates `total_frames` frames with a slow 1.0→1.08 zoom
         zf = (f"zoompan=z='1+0.08*on/{total_frames}':d={total_frames}"
               f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={W}x{H}:fps={fps}")
-        return ["ffmpeg", "-y", "-i", str(frame), "-i", str(audio),
-                "-filter_complex", f"[0:v]{zf},format=yuv420p[v]", "-map", "[v]", "-map", "1:a"] + common_out
+        return ["ffmpeg", "-y", "-i", str(frame), "-i", str(audio), *tag_input,
+                "-filter_complex", f"[0:v]{zf},format=yuv420p[v]" + (";" + tag_mix if tag_mix else ""),
+                "-map", "[v]", "-map", audio_map] + common_out
     return ["ffmpeg", "-y", "-loop", "1", "-framerate", str(fps), "-i", str(frame),
-            "-i", str(audio), "-map", "0:v", "-map", "1:a"] + common_out
+            "-i", str(audio), *tag_input, *(["-filter_complex", tag_mix] if tag_mix else []),
+            "-map", "0:v", "-map", audio_map] + common_out
 
 
 def encode_video(frame: Path, audio: Path, video: Path, duration: float, *, zoom: bool = False,
                  fps: int = 30, crf: int = 20, preset: str = "medium", say: Say = print,
-                 dry_run: bool = False) -> None:
-    run(video_command(frame, audio, video, duration, zoom=zoom, fps=fps, crf=crf, preset=preset), say, dry_run)
+                 dry_run: bool = False, tag_track: Path | None = None) -> None:
+    run(video_command(frame, audio, video, duration, zoom=zoom, fps=fps, crf=crf, preset=preset,
+                      tag_track=tag_track), say, dry_run)
 
 
 # ----------------------------------------------------------------------------- mp3
-def encode_mp3(audio: Path, mp3: Path, *, bitrate: str = "320k", say: Say = print, dry_run: bool = False) -> None:
-    """320 kbps MP3 — or an unchanged copy when the source already is one. Never touches the source."""
+def mp3_command(audio: Path, mp3: Path, *, bitrate: str = "320k", tag_track: Path | None = None) -> list[str]:
+    if tag_track:
+        from .audiotag import mix_filter
+        return ["ffmpeg", "-y", "-i", str(audio), "-i", str(tag_track),
+                "-filter_complex", mix_filter("[0:a]", "[1:a]") + "[a]", "-map", "[a]",
+                "-c:a", "libmp3lame", "-b:a", bitrate, str(mp3)]
+    return ["ffmpeg", "-y", "-i", str(audio), "-vn", "-c:a", "libmp3lame", "-b:a", bitrate, str(mp3)]
+
+
+def encode_mp3(audio: Path, mp3: Path, *, bitrate: str = "320k", say: Say = print, dry_run: bool = False,
+               tag_track: Path | None = None) -> None:
+    """
+    320 kbps MP3 — or an unchanged copy when the source already is one. With `tag_track`
+    the producer tag is mixed in, which means encoding even an MP3 source again.
+    Never touches the source.
+    """
+    if tag_track:
+        say("mp3:" + ("  (source is MP3 — encoded again because the producer tag is mixed in; a WAV export is better)"
+                      if audio.suffix.lower() == ".mp3" else ""))
+        run(mp3_command(audio, mp3, bitrate=bitrate, tag_track=tag_track), say, dry_run)
+        return
     if audio.suffix.lower() == ".mp3":
         say("mp3: source is already MP3 — copying it as is (no second lossy encode); a WAV export is better")
         if not dry_run:
             shutil.copyfile(audio, mp3)
         return
     say("mp3:")
-    run(["ffmpeg", "-y", "-i", str(audio), "-vn", "-c:a", "libmp3lame", "-b:a", bitrate, str(mp3)], say, dry_run)
+    run(mp3_command(audio, mp3, bitrate=bitrate), say, dry_run)
 
 
 def tag_mp3(mp3: Path, artwork: Path, *, title: str, artist: str, bpm: int = 0, key: str = "",
@@ -310,6 +353,9 @@ def tag_mp3(mp3: Path, artwork: Path, *, title: str, artist: str, bpm: int = 0, 
     tags.save(mp3, v2_version=3)                 # ID3v2.3 = widest player compatibility
 
 
+tag_mp3_file = tag_mp3      # render_beat has a parameter named tag_mp3
+
+
 # ----------------------------------------------------------------------------- verify
 def verify(video: Path, duration: float, say: Say = print) -> None:
     """ffprobe the result: 1920×1080, yuv420p, same length as the audio. RenderError(code 2) if not."""
@@ -328,20 +374,31 @@ def verify(video: Path, duration: float, say: Say = print) -> None:
 
 # ----------------------------------------------------------------------------- the whole step
 def render_beat(folder: Path, meta: Meta, artist: str, *, force: bool = False, dry_run: bool = False,
-                preset: str = "medium", crf: int = 20, fps: int = 30, say: Say = print) -> bool:
+                preset: str = "medium", crf: int = 20, fps: int = 30, say: Say = print,
+                tag_video: "TagSpec | None" = None, tag_mp3: "TagSpec | None" = None,
+                cover: Path | None = None) -> bool:
     """
     beats/<slug> → out/frame.png thumb.jpg artwork.jpg video.mp4 beat.mp3.
+    `tag_video` / `tag_mp3`: the producer tag to mix into the video's sound / the MP3.
+    `cover`: use this picture instead of the one in the folder (a dry run with the cover pool).
     Returns False when the outputs were already current (nothing done).
     """
     need_tools()
-    audio, cover_path = find_inputs(folder)
+    if cover is None:
+        audio, cover_path = find_inputs(folder)
+    else:
+        audio, cover_path = find_inputs_audio(folder), cover
     out = folder / "out"
     credit = credit_line(artist, meta.collabs)
-    fp = fingerprint([audio, cover_path], {
+    tag = tag_video or tag_mp3
+    params: dict[str, Any] = {
         "title": meta.title, "credit": credit, "bpm": meta.bpm, "key": meta.key,
         "comment": meta.beatstars_url, "text_overlay": meta.text_overlay, "zoom": meta.zoom,
         "layout": meta.video_layout, "margin": meta.video_margin,
-    })
+    }
+    if tag:                                  # only then, so renders from before the tag stay current without one
+        params["tag"] = {"video": tag_video.params if tag_video else None, "mp3": tag_mp3.params if tag_mp3 else None}
+    fp = fingerprint([audio, cover_path] + ([tag.path] if tag and tag.path.is_file() else []), params)
     if not force and not dry_run and is_current(out, "video", fp, VIDEO_OUTPUTS):
         say(f"video: up to date in {out} — nothing to do (use --force to render again)")
         return False
@@ -350,36 +407,46 @@ def render_beat(folder: Path, meta: Meta, artist: str, *, force: bool = False, d
     say(f"audio: {audio.name}  {duration:.2f} s")
     say(f"cover: {cover_path.name}")
     frame_path, thumb_path, art_path = out / "frame.png", out / "thumb.jpg", out / "artwork.jpg"
-    video_path, mp3_path = out / "video.mp4", out / "beat.mp3"
+    video_path, mp3_path, track_path = out / "video.mp4", out / "beat.mp3", out / TAG_TRACK
 
     # 1) frame + thumbnail + artwork (Pillow)
     if not dry_run:
         out.mkdir(parents=True, exist_ok=True)
-        cover = load_cover(cover_path)
+        cover_image = load_cover(cover_path)
         text = frame_text(meta, artist)
-        frame_1080 = build_frame(cover, (W, H), text=text, layout=meta.video_layout, margin_frac=meta.video_margin)
+        frame_1080 = build_frame(cover_image, (W, H), text=text, layout=meta.video_layout,
+                                 margin_frac=meta.video_margin)
         # zoom: oversample the frame so zoompan does not jitter
-        frame = build_frame(cover, (W * 2, H * 2), text=text, layout=meta.video_layout,
+        frame = build_frame(cover_image, (W * 2, H * 2), text=text, layout=meta.video_layout,
                             margin_frac=meta.video_margin) if meta.zoom else frame_1080
         frame.save(frame_path, "PNG", compress_level=3)   # PNG (RGB) → ffmpeg makes limited-range yuv420p
         make_thumbnail(frame_1080, thumb_path)
-        make_artwork(cover, art_path)
+        make_artwork(cover_image, art_path)
         say(f"frame: {frame_path.name}  thumb: {thumb_path.name} ({thumb_path.stat().st_size // 1024} kB)")
 
-    # 2) video
-    say("video:" + ("  (slow zoom — this takes longer)" if meta.zoom else ""))
-    encode_video(frame_path, audio, video_path, duration, zoom=meta.zoom, fps=fps, crf=crf, preset=preset,
-                 say=say, dry_run=dry_run)
+    try:
+        # 2) the producer-tag track (numpy), laid over the beat by ffmpeg in the next two steps
+        tagged = False
+        if tag:
+            from .audiotag import make_track
+            tagged = make_track(tag, audio, duration, track_path, say=say, dry_run=dry_run)
 
-    # 3) mp3 + tags
-    encode_mp3(audio, mp3_path, say=say, dry_run=dry_run)
+        # 3) video
+        say("video:" + ("  (slow zoom — this takes longer)" if meta.zoom else ""))
+        encode_video(frame_path, audio, video_path, duration, zoom=meta.zoom, fps=fps, crf=crf, preset=preset,
+                     say=say, dry_run=dry_run, tag_track=track_path if tagged and tag_video else None)
+
+        # 4) mp3 + tags
+        encode_mp3(audio, mp3_path, say=say, dry_run=dry_run, tag_track=track_path if tagged and tag_mp3 else None)
+    finally:
+        track_path.unlink(missing_ok=True)
     if dry_run:
         say("dry run — nothing rendered")
         return True
-    tag_mp3(mp3_path, art_path, title=meta.title, artist=credit.removeprefix("prod. "), bpm=meta.bpm,
-            key=meta.key, year=datetime.now().year, comment=meta.beatstars_url)
+    tag_mp3_file(mp3_path, art_path, title=meta.title, artist=credit.removeprefix("prod. "), bpm=meta.bpm,
+                 key=meta.key, year=datetime.now().year, comment=meta.beatstars_url)
 
-    # 4) verify
+    # 5) verify
     verify(video_path, duration, say)
     say(f"mp3: {mp3_path.name}  {mp3_path.stat().st_size / 1e6:.1f} MB  (tags: title/artist/bpm/key/artwork)")
     save_state(out, "video", fp)

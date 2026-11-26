@@ -12,14 +12,28 @@ default_language: en
 ai_model: ""                   # optional: model name for `draft --ai`; empty = disabled
 
 # Channel defaults — used for every beat unless beats/<slug>/meta.yaml overrides a line.
-# Title, BPM, key and collabs always come from the audio file name.
+# Title, BPM, key and collabs always come from the audio file name; the artists come from
+# `rotation:` below.
 defaults:
-  type_beat: ["Dro Kenji", "Juice WRLD"]           # the artists in the title: "… | Dro Kenji x Juice WRLD Vibes"
-  similar: ["Shaun Sloan", "Polo G", "Lil Durk"]   # same-lane artists: tags only
-  mood: ["melodic"]                                # → "melodic type beat" tags
-  free: true                                       # (FREE) title, free hashtags, "free …" tags
+  mood: ["melodic", "pain"]                        # → "melodic type beat", "pain type beat" tags
+  free: true                                       # (FREE) title, free hashtags
   tags_extra: []
   playlist: ""                                     # empty = playlist_default above
+
+# Artist rotation — each new draft takes the next pair (the artists in the title:
+# "… | Dro Kenji x Juice WRLD Vibes"), then starts again at the top. A beat whose meta.yaml
+# has its own `type_beat:` keeps that and does not use up a pair. `beatpub queue` shows the pairs.
+rotation:
+  pairs:
+    - ["Dro Kenji", "Juice WRLD"]
+    - ["Shaun Sloan", "Dro Kenji"]
+    - ["Juice WRLD", "Lil Tjay"]
+    - ["Rod Wave", "Toosii"]
+    - ["Polo G", "Lil Durk"]
+    - ["NoCap", "Rylo Rodriguez"]
+    - ["YFN Lucci", "Lil Durk"]
+    - ["The Kid LAROI", "Iann Dior"]
+  similar_from_pool: true      # the other artists of this list become "… type beat" tags, as far as the 500 characters allow
 
 # Scheduling chain — a beat with no `publish:` line in its meta.yaml gets the next free slot:
 # the day after the latest date already taken (never earlier than tomorrow). `beatpub queue` lists them.
@@ -33,3 +47,21 @@ shorts:
   enabled: true
   playlist: ""                 # optional separate playlist for Shorts; empty = none
   publish_offset_hours: 2      # Short goes public this many hours after the long video (0 = same time)
+
+# Producer tag — mixed over the beat in the rendered files; your own beat file is never changed.
+tag:
+  file: assets/tag.wav         # empty = no tag
+  at_start: true               # a tag right at 0:00
+  every_seconds: 30            # then one every 30 s, never running past the end of the beat
+  gain_db: -3                  # volume of the tag (0 = as loud as the file)
+  apply_to: [video, short, mp3]
+
+# Cover pool — a beat folder without a picture takes the oldest one from this folder;
+# the original then moves to covers/used/.
+covers:
+  folder: covers
+
+report:
+  email_to: capryonthebeat@gmail.com
+  smtp_user: capryonthebeat@gmail.com
+  days: 7

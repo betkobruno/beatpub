@@ -27,7 +27,8 @@ Short, uploaded to your channel with titles, descriptions and tags in your house
 
 ## First run
 
-1. Put your links, playlist name and usual artists in `config.yaml`.
+1. Put your links, playlist name and artist pairs (`rotation:`) in `config.yaml`; your producer tag goes in
+   `assets\tag.wav` and spare cover photos in `covers\`.
 2. Follow [docs/YOUTUBE_API_SETUP.md](docs/YOUTUBE_API_SETUP.md) until `client_secret.json` is in this folder.
 3. `beatpub auth` — opens the browser once; the login is kept in `token.json`.
 4. `beatpub learn` — optional: reads your own videos and shows your best title patterns and tags.
@@ -52,8 +53,12 @@ beatpub run --folder 2027-01                      # every beat in name order, on
 beatpub clean --folder 2027-01                    # afterwards: delete the big rendered files of uploaded beats
 ```
 
-- Title, BPM, key and co-producers come from the file name; artists, moods and `free` from
-  `defaults:` in `config.yaml`. A `meta.yaml` (`beatpub new <slug>`) is only for a beat that differs.
+- Title, BPM, key and co-producers come from the file name; moods and `free` from `defaults:` in
+  `config.yaml`; the artists from `rotation:` — each new draft takes the next pair. A `meta.yaml`
+  (`beatpub new <slug>`) is only for a beat that differs.
+- The producer tag (`tag:` in `config.yaml`) is mixed over the beat at 0:00 and every 30 s in the video,
+  the Short and the MP3; your beat file is never changed.
+- A beat folder without a picture takes the oldest photo from `covers\`; the original moves to `covers\used\`.
 - Nothing is uploaded without your approval (`--yes` skips the question). `--dry-run` works on
   every command.
 - Running again skips what is already done; a beat is uploaded once. `--force` redoes a step.
@@ -74,11 +79,13 @@ claude.ai subscription); without them the template draft is used.
 ## Tests
 
 `python -m pytest` (fast, no ffmpeg, no network) and `python -m pytest -m acceptance`
-(renders a generated 60-second beat with ffmpeg, about half a minute).
+(renders a generated 60-second beat with ffmpeg and finds the producer tag again in the rendered sound,
+about a minute).
 
 ## The stand-alone scripts
 
-`scripts\render.py` and `scripts\short.py` do the same rendering without installing BeatPub:
+`scripts\render.py` and `scripts\short.py` do the same rendering without installing BeatPub
+(without the producer tag and the cover pool, which need `config.yaml`):
 
 ```
 python -m pip install -r requirements-render.txt

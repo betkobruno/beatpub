@@ -105,30 +105,40 @@ def fit_tags(tags: list[str], limit: int = TAGS_MAX) -> tuple[list[str], list[st
     return kept, tags[len(kept):]
 
 
+def _unique(raw: list[str], seen: set[str]) -> list[str]:
+    """Cleaned tags without empties or repeats (case-insensitive); `seen` carries over between calls."""
+    tags: list[str] = []
+    for tag in map(clean_tag, raw):
+        if tag and tag.lower() not in seen:
+            seen.add(tag.lower())
+            tags.append(tag)
+    return tags
+
+
 def build_tags(meta: Meta, pools: dict[str, list[str]]) -> tuple[list[str], list[str]]:
     """
-    per_artist for each type_beat, per_similar for each similar, per_mood for each mood,
-    base, tags_extra — in that order (= priority). Deduped case-insensitively, then trimmed
-    from the end to 500 characters → (tags, dropped). The "free …" tags stay in even when
-    meta.free is false (the owner's choice): `free` only changes the title and the hashtags.
+    per_artist for each type_beat, per_mood for each mood, base, tags_extra — in that order
+    (= priority), deduped case-insensitively and trimmed from the end to 500 characters
+    → (tags, dropped). Then per_similar for each similar artist, in order, as long as a tag
+    still fits: the similar artists only fill the space that is left, so the ones that do
+    not fit are not reported as dropped. The "free …" tags stay in even when meta.free is
+    false (the owner's choice): `free` only changes the title and the hashtags.
     """
     raw: list[str] = []
     for artist in meta.type_beat:
         raw += [p.replace("{a}", artist.lower()) for p in pools["per_artist"]]
-    for artist in meta.similar:
-        raw += [p.replace("{a}", artist.lower()) for p in pools["per_similar"]]
     for mood in meta.mood:
         raw += [p.replace("{m}", mood.lower()) for p in pools["per_mood"]]
     raw += pools["base"]
     raw += meta.tags_extra
     seen: set[str] = set()
-    tags: list[str] = []
-    for tag in map(clean_tag, raw):
-        if not tag or tag.lower() in seen:
-            continue
-        seen.add(tag.lower())
-        tags.append(tag)
-    return fit_tags(tags)
+    tags, dropped = fit_tags(_unique(raw, seen))
+    if not dropped:
+        fillers = [p.replace("{a}", artist.lower()) for artist in meta.similar for p in pools["per_similar"]]
+        for tag in _unique(fillers, seen):
+            if tags_length(tags + [tag]) <= TAGS_MAX:
+                tags.append(tag)
+    return tags, dropped
 
 
 # ----------------------------------------------------------------------------- templates
@@ -251,7 +261,7 @@ def build_drafts(meta: Meta, config: Config, templates: Path, now: datetime | No
     if not meta.title:
         raise DraftError("no title: put it in the audio file name or set `title:` in meta.yaml")
     if not meta.type_beat:
-        raise DraftError("no type_beat: list at least one artist under `defaults:` in config.yaml or in meta.yaml")
+        raise DraftError("no type_beat: list artist pairs under `rotation:` in config.yaml or set type_beat in meta.yaml")
     env = template_env(templates)
     context = base_context(meta, config)
     tags, dropped = build_tags(meta, load_tag_pools(templates))
@@ -380,7 +390,9 @@ def inputs_fingerprint(meta: Meta, config: Config, templates: Path, ai: bool) ->
     """Changes whenever something the drafts are made from changes (meta, config, templates, --ai)."""
     files = {name: (templates / name).read_text(encoding="utf-8") if (templates / name).is_file() else ""
              for name in TEMPLATE_FILES}
-    config_part = {k: v for k, v in asdict(config).items() if k not in ("root", "warnings")}
+    # tag, covers and report change nothing in a draft
+    config_part = {k: v for k, v in asdict(config).items()
+                   if k not in ("root", "warnings", "tag", "covers", "report")}
     meta_part = {k: v for k, v in asdict(meta).items() if k != "warnings"}
     return _sha(json.dumps([meta_part, config_part, files, ai], sort_keys=True, default=str, ensure_ascii=False))
 

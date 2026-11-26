@@ -10,9 +10,9 @@ from typing import Any
 PUBLISHED_NAME, STATS_NAME = "published.csv", "stats.csv"
 PUBLISH_JSON, SHORT_PUBLISH_JSON = "publish.json", "short_publish.json"
 FIELDS = ("uploadedAt", "kind", "slug", "videoId", "url", "title", "privacy", "publishAt",
-          "hook_text", "short_layout", "linked_video")
+          "hook_text", "short_layout", "linked_video", "artist_pair", "pair_from")
 STATS_FIELDS = ("kind", "slug", "videoId", "title", "uploadedAt", "views", "likes", "comments",
-                "hook_text", "short_layout", "url", "fetchedAt")
+                "hook_text", "short_layout", "artist_pair", "url", "fetchedAt")
 
 
 def now_iso() -> str:
@@ -20,9 +20,32 @@ def now_iso() -> str:
 
 
 # ----------------------------------------------------------------------------- published.csv
+def _widen_header(path: Path) -> None:
+    """
+    A published.csv from before a column was added: give it today's header, with the new
+    columns empty in the old rows. The rows themselves are copied value for value.
+    """
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        header, rows = list(reader.fieldnames or []), list(reader)
+    if header == list(FIELDS) or not set(header) <= set(FIELDS):
+        return                                  # current, or not a header of ours: leave the file alone
+    fresh = path.with_name(path.name + ".tmp")
+    with fresh.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows({field: row.get(field) or "" for field in FIELDS} for row in rows)
+    fresh.replace(path)
+
+
 def append_published(path: Path, row: dict[str, Any]) -> None:
-    """Add one row; the header is written when the file is new. Existing rows are never touched."""
+    """
+    Add one row; the header is written when the file is new. Existing rows are never
+    changed (an older file only gets the columns added since, empty).
+    """
     new = not path.is_file() or path.stat().st_size == 0
+    if not new:
+        _widen_header(path)
     with path.open("a", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore")
         if new:
@@ -71,6 +94,31 @@ def stats_rows(rows: list[dict[str, str]], stats: dict[str, dict[str, int]], fet
                       "found": numbers is not None})
     lines.sort(key=lambda l: (l["kind"] != "video", l["kind"], -(l["views"] or 0), l["title"]))
     return lines
+
+
+def pair_rows(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    The stats grouped by artist pair, best first: how many videos each pair has, their
+    views in total and per video, likes, comments, and the same pair's Shorts.
+    Uploads without a logged pair (from before the rotation) are left out.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    for line in lines:
+        pair = str(line.get("artist_pair") or "").strip()
+        if not pair or not line.get("found"):
+            continue
+        group = groups.setdefault(pair.lower(), {"pair": pair, "videos": 0, "views": 0, "likes": 0, "comments": 0,
+                                                 "shorts": 0, "short_views": 0})
+        if line.get("kind") == "short":
+            group["shorts"] += 1
+            group["short_views"] += line["views"] or 0
+        else:
+            group["videos"] += 1
+            for key in ("views", "likes", "comments"):
+                group[key] += line[key] or 0
+    rows = [{**g, "avg_views": round(g["views"] / g["videos"]) if g["videos"] else 0} for g in groups.values()]
+    rows.sort(key=lambda g: (-g["avg_views"], -g["views"], -g["short_views"], g["pair"].lower()))
+    return rows
 
 
 def write_stats(path: Path, lines: list[dict[str, Any]]) -> None:

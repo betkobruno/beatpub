@@ -67,6 +67,11 @@ beatpub/
     youtube.py              OAuth, learn, upload, thumbnail, playlist, stats
     log.py                  published.csv
     schedule.py             the scheduling chain: next free slot, queue; finding beat and month folders
+    rotation.py             the artist rotation: which pair a beat's draft gets
+    audiotag.py             the producer tag: positions, the numpy tag track, the amix filter
+  assets/
+    tag.wav                 the owner's producer tag (media: gitignored)
+  covers/                   the cover pool; covers/used/ holds the pictures already given to a beat
   scripts/
     render.py               TESTED reference implementation of the video step — read it first
     short.py                TESTED reference implementation of the Short step
@@ -82,11 +87,12 @@ beatpub/
     <month>/<slug>/         optional: one level of grouping, e.g. 2027-01/03-tuesday-night (slug "2027-01/03-tuesday-night")
     <slug>/                 one folder per beat:
       <any name>.wav|mp3    input (first *.wav, else *.mp3/*.flac/*.aiff); title/BPM/key/@handles parsed from the name
-      <any name>.jpg|png    input (first *.jpg/*.jpeg/*.png/*.webp; HEIC → clear error)
+      <any name>.jpg|png    input (first *.jpg/*.jpeg/*.png/*.webp; HEIC → clear error); none → taken from covers/
       meta.yaml             input (optional for render; needed for draft — it holds type_beat)
       out/                  everything generated: frame.png thumb.jpg artwork.jpg video.mp4 beat.mp3
                             short.mp4 short_frame.png short_cover.jpg short_pick.json
                             draft.yaml publish.json short_draft.yaml short_publish.json
+                            pair.json (the title artists the draft was written with, and where they came from)
   docs/
     SETUP_WINDOWS.md        the owner's walkthrough
     YOUTUBE_API_SETUP.md    Google Cloud + audit walkthrough (owner reads this, you don't need to)
@@ -101,14 +107,14 @@ title: "Ran Away"                # DEFAULTS to the file name's title (parse_beat
 bpm: 142                         # default from the file name
 key: "F minor"                   # default from the file name
 collabs: ["sinfulyts"]           # default: @handles in the file name minus the owner's own
-type_beat: ["Dro Kenji", "Juice WRLD"]   # ordered; title says "Dro Kenji x Juice WRLD Vibes"
-similar: ["Shaun Sloan", "Polo G"]       # same-lane artists: tags only; optional
+type_beat: ["Dro Kenji", "Juice WRLD"]   # ordered; title says "Dro Kenji x Juice WRLD Vibes"; empty = the rotation's next pair
+similar: ["Shaun Sloan", "Polo G"]       # same-lane artists: tags only; empty = the rest of the rotation pool
 mood: ["melodic"]                # feeds tags; optional
 free: true                       # "(FREE)" prefix and free hashtags ("free …" tags stay either way)
 beatstars_url: ""                # the beat's own bsta.rs link → "Purchase:" line; empty = no Purchase line
 playlist: ""                     # playlist NAME on the channel; falls back to config.playlist_default
 publish: ""                      # "" (= next free slot when config.schedule.enabled), private, unlisted, public, or an ISO datetime
-tags_extra: []                   # appended to generated tags
+tags_extra: []                   # added after the base tags, before the similar artists
 text_overlay: false              # title/credit on the 16:9 frame
 zoom: false                      # slow zoom on the 16:9 video
 video_layout: fit                # fit = full height, uncropped (default) | fill = cropped to 16:9
@@ -123,18 +129,34 @@ hook_text: ""                    # optional one line under the picture
 short_publish: ""                # like publish; empty = config.shorts.publish_offset_hours after the video
 ```
 
-**Channel defaults.** The owner uses the same artists, moods and tags for every video and
-only the beat changes, so `config.yaml` has a `defaults:` block (`type_beat`, `similar`,
-`mood`, `free`, `tags_extra`, `playlist`). Resolution order for every meta key: value in
-`meta.yaml` if present and non-empty → `config.defaults` → the file name (title, bpm, key,
-collabs) → built-in default. `beatpub new` therefore writes a `meta.yaml` that holds only
-what it read from the file name, with the channel defaults shown as comments so the owner
-sees what will be used and can override one line when a beat is different. A beat folder
-with no `meta.yaml` at all is still valid: `beatpub run <slug>` works on file name +
-defaults alone.
+**Channel defaults.** The owner uses the same moods and tags for every video and only the
+beat and the artists change, so `config.yaml` has a `defaults:` block (`type_beat`,
+`similar`, `mood`, `free`, `tags_extra`, `playlist`; the owner sets `mood: ["melodic",
+"pain"]` and leaves the artists to the rotation). Resolution order for every meta key:
+value in `meta.yaml` if present and non-empty → the artist rotation (`type_beat`, `similar`)
+→ `config.defaults` → the file name (title, bpm, key, collabs) → built-in default.
+`beatpub new` therefore writes a `meta.yaml` that holds only what it read from the file
+name, with the channel defaults shown as comments so the owner sees what will be used and
+can override one line when a beat is different. A beat folder with no `meta.yaml` at all is
+still valid: `beatpub run <slug>` works on file name + rotation + defaults alone.
 
-Validation: `title` (from meta or the file name) and `type_beat` (from meta or
-`config.defaults`, ≥1) required for `draft`; `bpm` 40–300; `publish` datetime must be in the future and implies `private` +
+**Artist rotation.** `config.yaml` → `rotation: {pairs: [[a, b], …], similar_from_pool}`.
+Each new draft takes the next pair round-robin: `pairs[n % len(pairs)]`, where n = the
+number of other beats holding a rotation pair — drafted beat folders (`out/pair.json` with
+`source: rotation`) and video rows in `published.csv` with `pair_from: rotation` (so a
+deleted beat folder still counts), one per slug. A beat whose `meta.yaml` sets `type_beat`
+keeps that, holds no pair and is skipped in the count. The pair is written to
+`out/pair.json` when the draft is written and reused on every later draft of that beat
+(also with `--force`) while it is still in `rotation.pairs`; a dry run writes nothing, and
+a `--folder` dry run hands out consecutive pairs in memory. With `similar_from_pool: true`
+every artist of the pool (all pairs, deduped, in order) that is not in the beat's
+`type_beat` becomes `similar` unless `meta.yaml` sets `similar`. The pair is printed by
+`draft`, logged in `publish.json` and `published.csv` (`artist_pair`, `pair_from` =
+rotation | meta | defaults), shown in `queue` (plus "the next new draft gets …") and
+grouped in `stats`.
+
+Validation: `title` (from meta or the file name) and `type_beat` (from meta, the
+rotation or `config.defaults`, ≥1) required for `draft`; `bpm` 40–300; `publish` datetime must be in the future and implies `private` +
 `publishAt`. Unknown keys → warning, not error. The file-name convention is
 `parse_beat_name()` / `find_inputs()` in `scripts/render.py` — port them into `meta.py`
 and keep their unit cases (handles, `142bpm`, `C#min`, underscores, key before BPM, no
@@ -205,6 +227,27 @@ behaviour identical. Keep `scripts/render.py` runnable on its own.
   TKEY, TDRC year, COMM = beatstars_url if set, APIC = artwork.jpg. Never touch the source.
 - Verify with ffprobe: 1920×1080, yuv420p (accept yuvj420p with a printed note), |video
   duration − audio duration| < 0.5 s. Non-zero exit on mismatch.
+- **Producer tag** (`beatpub/audiotag.py`; package only, the stand-alone scripts do not have
+  it). `config.yaml` → `tag: {file, at_start, every_seconds, gain_db, apply_to: [video,
+  short, mp3]}`; no block or `file: ""` = no tag. Positions = 0 s when `at_start`, then
+  `k × every_seconds`, kept only where `position + tag length ≤ duration` (never past the
+  end of the beat). The tag is decoded by ffmpeg to float32 stereo at the beat's sample
+  rate (a mono tag is doubled in numpy, not by ffmpeg, which would turn it down 3 dB),
+  placed on a silent numpy track of the beat's length at `gain_db`, written as a 16-bit WAV
+  work file (`out/tag_track.wav`, deleted after the render) and mixed over the beat by
+  ffmpeg: `[beat]aformat=sample_fmts=fltp:channel_layouts=stereo[beat];[track]aformat=…[tag];
+  [beat][tag]amix=inputs=2:duration=first:normalize=0` — the beat's level is untouched, no
+  limiter. Applied to the outputs in `apply_to`; with `mp3`, an MP3 source is encoded again
+  (it can no longer be copied) and the note says so. The source audio file is never
+  modified. The tag file and its settings are part of the render fingerprint (only when a
+  tag is configured), so changing them re-renders. Missing tag file → clear error.
+- **Cover pool.** `config.yaml` → `covers: {folder}`. A beat folder that has an audio file
+  but no image takes the oldest file (mtime, then name) with an image extension from the
+  pool at `render` / `short render`: copied into the beat folder, then the original is
+  moved to `<pool>/used/` (numbered if that name exists). A folder with a picture never
+  touches the pool; an empty pool is a one-line error and nothing is rendered; `--dry-run`
+  names the picture it would take and moves nothing (a `--folder` dry run promises each
+  beat a different one).
 - Speed note for the README: a 3-minute beat takes ~1–3 min at `-preset medium`;
   `--preset veryfast` is fine for a still image.
 
@@ -233,6 +276,9 @@ behaviour identical. Keep `scripts/render.py` runnable on its own.
   AAC 128k 48 kHz stereo; `+faststart`. Default = the still picture only. `short_wave:
   true` overlays `showwaves=s=1080x200:mode=cline:rate=30:colors=white@0.85:scale=sqrt`
   at y=1330 (frame converted to rgba first, then `format=yuv420p`).
+- Producer tag (when `short` is in `tag.apply_to`): always one at the clip's own start,
+  then every `every_seconds` within the clip, same fit rule; mixed with amix after the
+  fades, so the tag itself is not faded.
 - Verify: 1080×1920, h264/yuv420p (accept yuvj420p with a note), aac/48000, duration =
   section ± 0.3 s, ≤ 180 s. `short_cover.jpg` = the still.
 
@@ -253,15 +299,18 @@ style (see below); `learn` is for checking and for mining tags of the top videos
 
 **draft.** Render `templates/title.txt` and `templates/description.txt` (Jinja2) with
 meta + config; build tags from `templates/tags.yaml` in this order: `per_artist` for each
-`type_beat`, `per_similar` for each `similar`, `per_mood` for each `mood`, `base`,
-`tags_extra`; the "free …" tags stay in even when `free` is false (the owner markets every
-beat with them; `free` only switches the "(FREE)" title prefix and the free hashtags); dedupe
-case-insensitively; then trim to YouTube's limits:
+`type_beat`, `per_mood` for each `mood`, `base`, `tags_extra` — deduped case-insensitively
+and trimmed from the end to the limit — and then `per_similar` for each `similar`, one tag
+at a time as long as it still fits, so the similar artists only fill the space that is left
+(a tag that does not fit is passed over for a shorter one; they are not reported as
+dropped). The "free …" tags stay in even when `free` is false (the owner markets every
+beat with them; `free` only switches the "(FREE)" title prefix and the free hashtags).
+YouTube's limits:
 - title ≤ 100 chars (trim the type-beat list first, then the title, never mid-word);
   description ≤ 5000; neither may contain `<` or `>`
 - tags: total ≤ 500 chars where commas between tags count and any tag containing a
   space is counted as if wrapped in quotes (that is how YouTube counts) — drop from the
-  end of the list until it fits
+  end of the priority list until it fits
 - `keyword_line` = the final tag list joined with ", " (the "(TAGS)" block in the
   description, as on the channel)
 **Scheduling chain.** `config.yaml` → `schedule: {enabled, time: "HH:MM" local, every_days}`.
@@ -319,8 +368,12 @@ the Short is public now too). Write `out/short_publish.json`, log `kind=short`.
 
 **stats.** For every row in `published.csv`: `videos.list(part=statistics,
 id=<batch of 50>)` → `viewCount, likeCount, commentCount` → `stats.csv` plus a table
-grouped by `kind`, sorted by views. (That's the "which hook / which look works"
-comparison; `hook_text` and `short_layout` are logged with each Short for it.)
+grouped by `kind`, sorted by views, and a "by artist pair" table (videos, views, views per
+video, likes, comments, and the same pair's Shorts and their views; best views per video
+first; uploads without a logged pair are left out). (That's the "which hook / which look /
+which artists work" comparison; `hook_text` and `short_layout` are logged with each Short,
+`artist_pair` with every upload. An older `published.csv` gets the new columns added, empty,
+the first time a row is appended.)
 
 Quota (default): 100 `videos.insert` per day in their own bucket, 10,000 units/day for
 everything else — never a concern at this volume; no quota code needed beyond clear
@@ -347,8 +400,9 @@ playlist:     (FREE) Type Beats 2025
 audience:     not made for kids
 ```
 
-`config.yaml` holds the owner-specific parts (store URL, socials, playlist) and the
-channel defaults (artists, moods, free). Everything owner-specific comes from
+`config.yaml` holds the owner-specific parts (store URL, socials, playlist), the
+channel defaults (moods, free), the artist rotation, the producer tag and the cover pool.
+(`report:` — `email_to`, `smtp_user`, `days` — is read and validated but nothing uses it yet.) Everything owner-specific comes from
 `config.yaml` / `meta.yaml`, never hard-coded.
 
 ## Edge cases to handle
@@ -359,7 +413,10 @@ don't add a HEIC dependency); MP3 source (copy, don't re-encode); 24-bit/48 kHz 
 with quotes/emoji; title that exceeds 100 chars after templating; folder and user names
 with spaces and non-ASCII characters; ffmpeg missing; stale token; interrupted upload
 (resume); running `upload` twice; `publish` datetime in the past; playlist name not found
-(warn, skip); `short upload` before `upload`.
+(warn, skip); `short upload` before `upload`; a tag longer than the beat or the Short (no
+tag, one-line note); a mono tag or a mono beat; the tag file missing; an empty or missing
+cover pool; the same file name twice in `covers/used/`; a rotation pair removed from
+`config.yaml` after a beat took it (that beat takes the next pair at its next draft).
 
 ## Acceptance tests (must pass before you call a phase done)
 
@@ -376,6 +433,18 @@ Phase 1: `beatpub new` prefills title "Fixture Beat", 142, "F minor", collabs
 passes the ffprobe checks; `short_start: "0:47"` and `short_layout: card` work. Second
 run without `--force` does nothing. `pytest` covers the file-name parser, meta
 validation, title trimming and the tag-length rule (no ffmpeg in unit tests).
+
+Producer tag + cover pool (`tests/test_acceptance_tag.py`): a generated 1 s, 3 kHz tag
+(nothing in the fixture beat is near that frequency), `every_seconds: 20`, a pool of two
+pictures and a fixture beat folder without one. `beatpub render` takes the older picture
+(original now in `covers/used/`); the tag is detected in the decoded sound of `video.mp4`
+and `beat.mp3` at 0, 20 and 40 s ± 0.1 s (not at 60) at −3 dB; `short.mp4` has it at 0 and
+20 s of the clip and the section pick is unchanged; the source WAV is byte-identical; no
+tag track is left in `out/`; a second run does nothing; `apply_to: [video]` re-renders the
+MP3 and the Short without a tag; an MP3 source is tagged too; a missing tag file is a
+one-line error. Unit tests cover the positions, the numpy track, the ffmpeg commands, the
+rotation (round-robin, wrap-around, own `type_beat` skipped, redraft keeps the pair,
+`--folder` dry run, log / queue / stats) and the pool (oldest first, `used/`, empty).
 
 Phase 2: `beatpub learn` writes examples.json; `beatpub draft` reproduces the house
 format above for the example meta and obeys all limits; `beatpub upload --dry-run` and

@@ -45,8 +45,9 @@ def test_house_format():
     assert keyword_line == ", ".join(video.tags)
     assert video.tags[:6] == ["dro kenji type beat", "dro kenji beats", "free dro kenji type beat",
                               "juice wrld type beat", "juice wrld beats", "free juice wrld type beat"]
-    assert video.tags[6:9] == ["shaun sloan type beat", "polo g type beat", "lil durk type beat"]
-    assert video.tags[9:11] == ["melodic type beat", "free melodic type beat"] and video.tags[11] == "type beat"
+    assert video.tags[6:8] == ["melodic type beat", "free melodic type beat"]
+    assert video.tags[8:10] == ["type beat", "free for profit type beat"] and "rap" in video.tags
+    assert video.tags[-3:] == ["shaun sloan type beat", "polo g type beat", "lil durk type beat"]   # similar: last
     assert (video.privacy, video.publish_at, video.playlist, video.category_id, video.approved) == \
         ("private", "", "(FREE) Type Beats 2025", "10", False)
     assert drafting.validate_draft(video, NOW) == [] and drafting.validate_draft(short, NOW) == []
@@ -136,8 +137,33 @@ def test_tags_dedupe_and_trim_from_the_end():
     assert dropped == ["x" * 480] and drafting.tags_length(tags) <= 500
     many = build_meta({"similar": [f"Artist Number {i}" for i in range(40)]}, STEM, "CapryBeats", CONFIG.defaults)
     tags, dropped = drafting.build_tags(many, POOLS)
-    assert drafting.tags_length(tags) <= 500 and dropped
+    assert drafting.tags_length(tags) <= 500 and dropped == []        # similar artists only fill what is left
     assert tags[:3] == ["dro kenji type beat", "dro kenji beats", "free dro kenji type beat"]   # priority kept
+    assert set(POOLS["base"]) <= set(tags)
+    similar = [t for t in tags if t.startswith("artist number")]
+    assert 0 < len(similar) < 40 and tags[-len(similar):] == similar and similar[0] == "artist number 0 type beat"
+
+
+def test_similar_tags_fill_the_space_that_is_left():
+    # a long name that no longer fits is passed over for a shorter one that does
+    meta = build_meta({"similar": ["A Very Long Artist Name That Needs Room", "Polo G", "NoCap"],
+                       "tags_extra": ["x" * 20]}, STEM, "CapryBeats", CONFIG.defaults)
+    tags, dropped = drafting.build_tags(meta, POOLS)
+    before = tags.index("x" * 20)
+    assert tags[before - 1] == "rap" and dropped == []                # per_artist, per_mood, base, tags_extra …
+    assert tags[before + 1:] == ["polo g type beat", "nocap type beat"]          # … then whichever similar fits
+    assert drafting.tags_length(tags) <= 500
+    # when the priority tags alone are too many, they are trimmed from the end and no similar tag gets in
+    full = build_meta({"tags_extra": ["y" * 60, "z" * 60], "similar": ["Polo G"]}, STEM, "CapryBeats", CONFIG.defaults)
+    tags, dropped = drafting.build_tags(full, POOLS)
+    assert dropped == ["z" * 60] and "polo g type beat" not in tags
+
+
+def test_the_base_pool_is_the_owners_list_in_order():
+    assert POOLS["base"] == [
+        "type beat", "free for profit type beat", "beats", "trap beat", "free beat", "rnb", "beat trap",
+        "rnb type beat", "music", "trap type beat", "free type beat", "beat type", "freestyle type beat",
+        "hip hop beat", "free for profit", "free trap beat", "beat", "type beats", "rap"]
 
 
 def test_channel_and_beat_tags_extra_both_reach_the_draft():

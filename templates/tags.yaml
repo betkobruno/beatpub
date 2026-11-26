@@ -1,34 +1,34 @@
 # Tag pools for `beatpub draft`, copied from the channel's best-performing videos.
 # Placeholders: {a} = each artist (type_beat / similar), {m} = each mood.
-# Order = priority when trimming to YouTube's 500-character limit (per_artist first).
+# Order = priority under YouTube's 500-character limit: per_artist, per_mood, base, then the
+# beat's tags_extra — and per_similar last, filling only the space that is left.
 # The "free …" tags are kept even when a beat has free: false (that only changes the title and hashtags).
-per_artist:            # for each entry in meta.type_beat — the artists in the title
+per_artist:            # for each entry in type_beat — the artists in the title
   - "{a} type beat"
   - "{a} beats"
   - "free {a} type beat"
-per_similar:           # for each entry in meta.similar — same-lane artists, tags only
-  - "{a} type beat"
-per_mood:              # for each entry in meta.mood, e.g. melodic, dark
+per_mood:              # for each entry in mood, e.g. melodic, pain
   - "{m} type beat"
   - "free {m} type beat"
 base:
   - "type beat"
-  - "type beats"
-  - "trap beat"
-  - "beats"
-  - "free beat"
-  - "freestyle type beat"
-  - "trap type beat"
-  - "hip hop beat"
-  - "free type beat"
-  - "beat"
-  - "beat type"
-  - "rap"
-  - "rnb"
-  - "free for profit"
-  - "beat trap"
   - "free for profit type beat"
+  - "beats"
+  - "trap beat"
+  - "free beat"
+  - "rnb"
+  - "beat trap"
   - "rnb type beat"
-  - "fl studio"
   - "music"
-  - "fl studio beginner tutorial"
+  - "trap type beat"
+  - "free type beat"
+  - "beat type"
+  - "freestyle type beat"
+  - "hip hop beat"
+  - "free for profit"
+  - "free trap beat"
+  - "beat"
+  - "type beats"
+  - "rap"
+per_similar:           # for each similar artist (the rest of the rotation) — only as far as space is left
+  - "{a} type beat"
