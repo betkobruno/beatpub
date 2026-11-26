@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 from beatpub import audiotag, render
 from beatpub.cli import app
 from beatpub.short import SAMPLE_RATE, decode_mono
-from fixtures import BAR, DROP_BAR, FIXTURE_STEM, cover_image, tag_onsets, write_tag, write_wav
+from fixtures import BAR, DROP_BAR, FIXTURE_STEM, TAG_SECONDS, cover_image, tag_onsets, write_tag, write_wav
 
 pytestmark = [pytest.mark.acceptance,
               pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")]
@@ -32,6 +32,7 @@ tag:
   every_seconds: 20
   gain_db: -3
   apply_to: [{apply_to}]
+  short_position: {short}
 covers:
   folder: covers
 """
@@ -51,7 +52,7 @@ def onsets(path: Path) -> list[float]:
 def project(tmp_path_factory: pytest.TempPathFactory):
     """A project with a 1 s tag, a pool of two covers, and a 60 s fixture beat that has no picture."""
     root = tmp_path_factory.mktemp("Používateľ tag pub")
-    (root / "config.yaml").write_text(CONFIG.format(apply_to="video, short, mp3"), encoding="utf-8")
+    (root / "config.yaml").write_text(CONFIG.format(apply_to="video, short, mp3", short="middle"), encoding="utf-8")
     (root / "assets").mkdir()
     write_tag(root / "assets" / "tag.wav")
     (root / "covers").mkdir()
@@ -103,14 +104,25 @@ def test_2_video_and_mp3_carry_the_tag_at_0_and_every_interval(project: Path):
     assert abs(inside).max() == pytest.approx(0.5 * 10 ** (-3 / 20) + 0.03, abs=0.03) and abs(outside).max() < 0.04
 
 
-def test_3_the_short_has_the_tag_at_its_own_start_and_interval(project: Path):
+def test_3_the_short_has_its_own_tag_in_the_middle_and_the_interval(project: Path):
     out = project / "beats" / "fixture" / "out"
     output = beatpub("short", "render", "fixture", "--preset", "veryfast")
-    assert "tag: tag.wav at 0:00, 0:20" in output and "cover pool" not in output
+    assert "tag: tag.wav at 0:14.7, 0:20" in output and "cover pool" not in output
     pick = json.loads((out / "short_pick.json").read_text(encoding="utf-8"))
     assert pick["start"] == pytest.approx(DROP_BAR * BAR, abs=0.05)     # the tag does not change the section
-    assert onsets(out / "short.mp4") == pytest.approx([0.0, 20.0], abs=0.1)       # 30.42 s clip: 0 and 20
-    assert not (out / "short_tag_track.wav").exists()
+    middle = (pick["length"] - TAG_SECONDS) / 2                         # 30.42 s clip, 1 s tag: 14.71
+    assert onsets(out / "short.mp4") == pytest.approx([middle, 20.0], abs=0.1)    # its own, then the interval
+    assert not (out / "tag_track.wav").exists()
+
+    # short_position is the Short's alone: changing it renders the Short again, not the video
+    for position, expected in (("start", [0.0, 20.0]), ("none", [20.0])):
+        (project / "config.yaml").write_text(CONFIG.format(apply_to="video, short, mp3", short=position),
+                                             encoding="utf-8")
+        assert "nothing to do" in beatpub("render", "fixture")
+        beatpub("short", "render", "fixture", "--preset", "veryfast")
+        assert onsets(out / "short.mp4") == pytest.approx(expected, abs=0.1)
+    (project / "config.yaml").write_text(CONFIG.format(apply_to="video, short, mp3", short="middle"), encoding="utf-8")
+    beatpub("short", "render", "fixture", "--preset", "veryfast")
 
 
 def test_4_second_run_does_nothing_and_a_tag_change_renders_again(project: Path):
@@ -119,7 +131,7 @@ def test_4_second_run_does_nothing_and_a_tag_change_renders_again(project: Path)
     assert len(list((project / "covers").glob("*.png"))) == 1          # and takes no second cover
 
     # apply_to: only the video keeps the tag; the MP3 and the Short are made without it
-    (project / "config.yaml").write_text(CONFIG.format(apply_to="video"), encoding="utf-8")
+    (project / "config.yaml").write_text(CONFIG.format(apply_to="video", short="middle"), encoding="utf-8")
     beatpub("render", "fixture", "--preset", "veryfast")
     beatpub("short", "render", "fixture", "--preset", "veryfast")
     assert onsets(out / "video.mp4") == pytest.approx([0.0, 20.0, 40.0], abs=0.1)
@@ -133,7 +145,7 @@ def test_5_mp3_source_and_missing_tag_file(project: Path):
     source = beat / "Night Drive 150bpm C#min @caprybeats.mp3"
     render.run(["ffmpeg", "-y", "-i", str(beat / "tmp.wav"), "-b:a", "128k", str(source)], say=lambda _: None)
     (beat / "tmp.wav").unlink()
-    (project / "config.yaml").write_text(CONFIG.format(apply_to="video, short, mp3"), encoding="utf-8")
+    (project / "config.yaml").write_text(CONFIG.format(apply_to="video, short, mp3", short="middle"), encoding="utf-8")
     original = source.read_bytes()
     output = beatpub("render", "mp3-source", "--preset", "ultrafast")
     assert "took newer.png" in output and "encoded again because the producer tag is mixed in" in output
@@ -144,3 +156,36 @@ def test_5_mp3_source_and_missing_tag_file(project: Path):
     (project / "assets" / "tag.wav").unlink()
     error = beatpub("render", "mp3-source", "--force", code=1)
     assert "producer tag" in error and "was not found" in error
+
+
+def test_6_the_limiter_keeps_a_beat_mastered_at_0_db_from_clipping_under_the_tag(tmp_path: Path):
+    """A full-scale beat plus the tag: without the limiter the sum clips, with it the peak stays at -0.3 dBFS."""
+    import wave
+
+    import numpy as np
+
+    sr = 44100
+    t = np.arange(4 * sr) / sr
+    beat = np.sin(2 * np.pi * 220 * t).astype(np.float32)               # peaks at 0 dBFS
+    pcm = (beat * 32767).astype("<i2")
+    with wave.open(str(tmp_path / "beat.wav"), "wb") as wav:
+        wav.setnchannels(2), wav.setsampwidth(2), wav.setframerate(sr)
+        wav.writeframes(np.repeat(pcm[:, None], 2, axis=1).tobytes())
+    tag = write_tag(tmp_path / "tag.wav")
+    track = tmp_path / "track.wav"
+    audiotag.write_wav(track, audiotag.build_track(audiotag.decode_stereo(tag, sr), sr, 4.0, [1.0], -3.0), sr)
+
+    def peaks(graph: str, name: str) -> tuple[float, float]:
+        out = tmp_path / name
+        render.run(["ffmpeg", "-y", "-i", str(tmp_path / "beat.wav"), "-i", str(track), "-filter_complex",
+                    graph + "[a]", "-map", "[a]", "-c:a", "pcm_f32le", str(out)], say=lambda _: None)
+        left = np.abs(audiotag.decode_stereo(out, sr)[:, 0])
+        return float(left[int(1.1 * sr): int(1.9 * sr)].max()), float(left[int(2.5 * sr): int(3.5 * sr)].max())
+
+    mix = audiotag.mix_filter("[0:a]", "[1:a]")
+    under_tag, _ = peaks(mix.removesuffix("," + audiotag.LIMITER), "unlimited.wav")
+    assert under_tag > 1.2                                              # this is what used to clip
+    ceiling = 10 ** (audiotag.LIMIT_DB / 20)
+    under_tag, elsewhere = peaks(mix, "limited.wav")
+    assert under_tag <= ceiling + 0.002 and elsewhere <= ceiling + 0.002
+    assert elsewhere > 0.9                                              # held at the ceiling, not turned down further

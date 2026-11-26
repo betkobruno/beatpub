@@ -51,10 +51,11 @@ shorts:
 # Producer tag — mixed over the beat in the rendered files; your own beat file is never changed.
 tag:
   file: assets/tag.wav         # empty = no tag
-  at_start: true               # a tag right at 0:00
-  every_seconds: 30            # then one every 30 s, never running past the end of the beat
+  at_start: false              # true = a tag right at 0:00 of the video and the MP3
+  every_seconds: 30            # one every 30 s, never running past the end of the beat
   gain_db: -3                  # volume of the tag (0 = as loud as the file)
   apply_to: [video, short, mp3]
+  short_position: middle       # the Short's own tag: start | middle | none (every_seconds applies within the clip too)
 
 # Cover pool — a beat folder without a picture takes the oldest one from this folder;
 # the original then moves to covers/used/.
@@ -62,7 +63,9 @@ covers:
   folder: covers
 
 # `beatpub report` — the weekly overview; `--send` mails it (see docs/WORKFLOW.md for the app password).
+# The two mail addresses (report.email_to, report.smtp_user) are in config.local.yaml.
 report:
-  email_to: capryonthebeat@gmail.com     # who gets the mail
-  smtp_user: capryonthebeat@gmail.com    # the Gmail account that sends it
   days: 7                                # how many days back the report looks
+
+# config.local.yaml (next to this file, never uploaded to GitHub) may repeat any line of this
+# file; its value wins. Blocks are merged line by line, so it only needs the lines that differ.

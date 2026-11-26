@@ -1,6 +1,7 @@
 """
 The producer tag: a short audio file laid over the beat at 0 s and every N seconds.
-The tag track is built with numpy and mixed in by ffmpeg; the beat file itself is never changed.
+The tag track is built with numpy and mixed in by ffmpeg, with a limiter behind the mix;
+the beat file itself is never changed.
 (Not to be confused with YouTube's search tags, which live in drafting.py.)
 """
 from __future__ import annotations
@@ -16,6 +17,9 @@ from .config import Config
 from .render import RenderError, Say, probe
 
 AFORMAT = "aformat=sample_fmts=fltp:channel_layouts=stereo"
+LIMIT_DB = -0.3                    # the ceiling of the limiter behind the tag mix, dBFS
+# level=disabled: alimiter would otherwise turn its output back up to 0 dBFS
+LIMITER = f"alimiter=limit={10 ** (LIMIT_DB / 20):.6f}:level=disabled"
 
 
 @dataclass(frozen=True)
@@ -25,11 +29,17 @@ class TagSpec:
     at_start: bool = True
     every_seconds: float = 30.0
     gain_db: float = -3.0
+    short_position: str = "middle"
 
     @property
     def params(self) -> list:
-        """What a render depends on besides the file itself (for skipping finished work)."""
-        return [self.at_start, self.every_seconds, self.gain_db]
+        """What the video and the MP3 depend on besides the file itself (for skipping finished work)."""
+        return [self.at_start, self.every_seconds, self.gain_db, f"limit {LIMIT_DB:g} dB"]
+
+    @property
+    def short_params(self) -> list:
+        """The same for the Short, which has its own position instead of `at_start`."""
+        return [self.short_position, self.every_seconds, self.gain_db, f"limit {LIMIT_DB:g} dB"]
 
 
 def spec_for(config: Config, output: str) -> TagSpec | None:
@@ -37,7 +47,8 @@ def spec_for(config: Config, output: str) -> TagSpec | None:
     path = config.tag_path
     if path is None or output not in config.tag.apply_to:
         return None
-    return TagSpec(path, config.tag.at_start, config.tag.every_seconds, config.tag.gain_db)
+    return TagSpec(path, config.tag.at_start, config.tag.every_seconds, config.tag.gain_db,
+                   config.tag.short_position)
 
 
 def tag_positions(duration: float, tag_length: float, every: float, at_start: bool = True) -> list[float]:
@@ -53,6 +64,19 @@ def tag_positions(duration: float, tag_length: float, every: float, at_start: bo
         positions.append(k * every)
         k += 1
     return [p for p in positions if p + tag_length <= duration + 1e-6]
+
+
+def short_positions(length: float, tag_length: float, every: float, position: str = "middle") -> list[float]:
+    """
+    Where the tag starts in a Short of `length` seconds: the Short's own tag — at its start,
+    centred on its middle, or none — plus one every `every` seconds counted from the start
+    of the clip. An interval tag that would overlap the Short's own is left out.
+    """
+    interval = tag_positions(length, tag_length, every, at_start=False)
+    if position == "none" or tag_length <= 0 or tag_length > length + 1e-6:
+        return interval
+    own = 0.0 if position == "start" else round(max(0.0, (length - tag_length) / 2), 3)
+    return sorted([own] + [p for p in interval if abs(p - own) >= tag_length])
 
 
 def build_track(tag: np.ndarray, sr: int, duration: float, positions: list[float], gain_db: float) -> np.ndarray:
@@ -115,19 +139,26 @@ def check(spec: TagSpec) -> None:
                           "`file:` under `tag:` in config.yaml to render without a tag")
 
 
-def make_track(spec: TagSpec, audio: Path, duration: float, track: Path, *, at_start: bool | None = None,
+def make_track(spec: TagSpec, audio: Path, duration: float, track: Path, *, short: bool = False,
                say: Say = print, dry_run: bool = False) -> bool:
     """
     Write the tag track for `duration` seconds of `audio` (at that file's sample rate) to
-    `track`. `at_start` overrides the spec (a Short always opens with the tag). Returns
-    False when no tag fits, so the output is made without one. A dry run writes nothing.
+    `track`. `short`: the positions of a Short (`short_position`) instead of the beat's
+    (`at_start`). Returns False when no tag goes in, so the output is made without one.
+    A dry run writes nothing.
     """
     check(spec)
     tag_length = float(probe(spec.path)["format"]["duration"])
-    positions = tag_positions(duration, tag_length, spec.every_seconds,
-                              spec.at_start if at_start is None else at_start)
+    if short:
+        positions = short_positions(duration, tag_length, spec.every_seconds, spec.short_position)
+    else:
+        positions = tag_positions(duration, tag_length, spec.every_seconds, spec.at_start)
     if not positions:
-        say(f"tag: {spec.path.name} ({tag_length:.1f} s) does not fit into {duration:.1f} s — no tag")
+        if tag_length > duration + 1e-6:
+            say(f"tag: {spec.path.name} ({tag_length:.1f} s) does not fit into {duration:.1f} s — no tag")
+        else:
+            say(f"tag: none — nothing is due within {duration:.1f} s "
+                f"({'short_position: none' if short else 'at_start: false'}, every {spec.every_seconds:g} s)")
         return False
     say(f"tag: {spec.path.name} at {', '.join(clock(p) for p in positions)}  ({spec.gain_db:+g} dB)")
     if not dry_run:
@@ -141,7 +172,10 @@ def mix_filter(beat: str, tag: str) -> str:
     """
     The filter chain that lays the tag track over the beat, without an output label.
     `beat` is an input pad ("[1:a]") or a chain that ends in the beat's audio; `tag` the
-    track's input pad. normalize=0: amix adds the two and leaves the beat's level alone.
+    track's input pad. normalize=0: amix adds the two and leaves the beat's level alone;
+    the limiter behind it holds the sum under LIMIT_DB, so a beat mastered near 0 dBFS
+    does not clip where the tag plays.
     """
     joint = "" if beat.endswith("]") else ","
-    return f"{beat}{joint}{AFORMAT}[beat];{tag}{AFORMAT}[tag];[beat][tag]amix=inputs=2:duration=first:normalize=0"
+    return (f"{beat}{joint}{AFORMAT}[beat];{tag}{AFORMAT}[tag];"
+            f"[beat][tag]amix=inputs=2:duration=first:normalize=0,{LIMITER}")

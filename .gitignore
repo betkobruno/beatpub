@@ -3,6 +3,7 @@ client_secret.json
 client_secret*.json*
 token.json
 report_password.txt
+config.local.yaml
 .env
 
 # generated media and drafts

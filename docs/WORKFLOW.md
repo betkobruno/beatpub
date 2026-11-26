@@ -207,22 +207,33 @@ file you exported is never changed; the tag only exists in the files in `out\`.
 ```yaml
 tag:
   file: assets/tag.wav
-  at_start: true               # a tag right at 0:00
-  every_seconds: 30            # then one every 30 seconds
+  at_start: false              # true = a tag right at 0:00 of the video and the MP3
+  every_seconds: 30            # one every 30 seconds
   gain_db: -3                  # volume: 0 = as loud as the file, -6 = half as loud
   apply_to: [video, short, mp3]
+  short_position: middle       # the Short's own tag: start | middle | none
 ```
 
-- In the **video and the MP3** the tag plays at 0:00, 0:30, 1:00 and so on. A tag that would
-  not finish before the beat ends is left out, so the last one never gets cut off.
-- The **Short** always opens with the tag, then repeats it every 30 seconds counted from the
-  start of the clip. A 30-second Short therefore has exactly one, at its start.
-- The render prints where they went: `tag: tag.wav at 0:00, 0:30, 1:00  (-3 dB)`.
+- In the **video and the MP3** the tag plays at 0:30, 1:00, 1:30 and so on — and at 0:00 too
+  with `at_start: true`. A tag that would not finish before the beat ends is left out, so
+  the last one never gets cut off.
+- The **Short** gets one tag of its own, wherever `short_position` says: `middle` (the
+  usual: the tag sits in the centre of the clip), `start` (the clip opens with it) or
+  `none`. `at_start` does not matter for the Short. The 30 seconds count inside the clip as
+  well, from its start — so a Short longer than 30 seconds gets more tags, also with
+  `none`; a tag that would land on top of the Short's own is left out. A 30-second Short
+  has exactly one, in its middle.
+- The render prints where they went: `tag: tag.wav at 0:30, 1:00, 1:30  (-3 dB)`.
 - `apply_to` lists what gets the tag. Take `mp3` out to keep `beat.mp3` clean for artists.
   `file: ""` switches the tag off everywhere.
 - The tag is added on top of the beat at the volume you set; the beat itself is not turned
   down. If the tag is too loud or too quiet, change `gain_db` and run the beat again — only
   beats that are not uploaded yet are rendered again.
+- Behind the mix sits a **limiter** with its ceiling at −0.3 dB, so a beat mastered right up
+  to 0 dB does not crackle where the tag plays on top of it. It only acts on peaks above
+  −0.3 dB: a beat with a little headroom passes through untouched; one mastered to the very
+  top has its highest peaks held 0.3 dB lower through the whole file. A file rendered
+  without a tag gets no limiter.
 - With the tag in the MP3, an MP3 you exported is encoded a second time (a WAV export avoids
   that).
 
@@ -661,10 +672,21 @@ Prints, for the last 7 days (`report.days` in `config.yaml`):
 **Mailing it (`--send`), set up once:**
 
 1. The mail is sent from the Gmail account in `report.smtp_user` to `report.email_to`
-   (both in `config.yaml`; they can be the same address).
+   (they can be the same address). Both are in `config.local.yaml`, not in `config.yaml`,
+   so the addresses are not uploaded to GitHub — see
+   [Private settings](#private-settings-configlocalyaml):
+
+   ```yaml
+   report:
+     email_to: you@gmail.com
+     smtp_user: you@gmail.com
+   ```
 2. That Gmail account needs 2-Step Verification on. Then create an **app password** at
    <https://myaccount.google.com/apppasswords> (name it "BeatPub"). Google shows 16 letters.
-3. `beatpub report --set-password` and paste them (nothing shows while you type). The
+3. `beatpub report --set-password` and **paste** them (nothing shows while you type). The
+   spaces Google shows are removed. Anything that is not exactly 16 plain letters a–z is
+   refused and nothing is stored — typing it by hand on a Slovak keyboard easily turns a
+   letter into `ň` or `š`, which Gmail can never accept. The
    password is kept in `report_password.txt` in the main folder — private like
    `token.json`, never uploaded to GitHub and never printed. It is not your normal Google
    password and only allows sending mail; you can delete it at the same Google page any time.
@@ -682,6 +704,24 @@ schtasks /Delete /TN "BeatPub weekly report" /F
 If the YouTube login has expired when the task runs ([section 6](#6-when-the-login-expires)),
 the mail still comes — with the queue, and a line saying the numbers are missing and to run
 `beatpub auth`.
+
+### Private settings: `config.local.yaml`
+
+`config.yaml` is uploaded to GitHub with the rest of the project. Anything that should stay
+on this computer goes in a second file next to it, `config.local.yaml`, which is never
+uploaded. It may repeat any line of `config.yaml`, and **its value wins**:
+
+```yaml
+report:
+  email_to: you@gmail.com
+  smtp_user: you@gmail.com
+```
+
+- It only needs the lines that differ. Blocks are merged line by line: the example above
+  keeps `report.days` from `config.yaml`.
+- A list (`apply_to: [video]`, the `pairs:` of the rotation) replaces the whole list.
+- No `config.local.yaml` at all is fine — then `config.yaml` is used alone.
+- `beatpub doctor` shows which lines it sets.
 
 ### `beatpub stats` — how the uploads are doing
 
@@ -717,7 +757,7 @@ Opens the browser once so you can allow BeatPub to use your channel.
 
 ### `beatpub doctor` — is everything in place?
 
-Checks Python, ffmpeg, `config.yaml`, the producer tag file, the cover pool (how many
+Checks Python, ffmpeg, `config.yaml` (and what `config.local.yaml` sets), the producer tag file, the cover pool (how many
 photos are waiting), the Google file and the login, one line each.
 The first thing to run when something seems off.
 
@@ -728,10 +768,19 @@ The first thing to run when something seems off.
 You will see a message like:
 
 ```
-error: the saved YouTube login has expired or was revoked — run `beatpub auth` again
+error: the saved YouTube login has expired or was revoked — run `beatpub auth` again (Google says: invalid_grant: Token has been expired or revoked.)
 ```
 
-Do what it says:
+The part after **Google says** is Google's own answer, word for word:
+
+| Google says | What it means |
+|---|---|
+| `invalid_grant: Token has been expired or revoked.` | The login is over: the 7 days ran out, or the permission was removed (by `beatpub auth --revoke`, at <https://myaccount.google.com/permissions>, or by a changed Google password). Google uses this one sentence for both and does not say which — if it is a week since the last `beatpub auth`, it is the 7 days. |
+| `invalid_grant: Bad Request` | The same, in other words. |
+| `invalid_grant: Account has been deleted` | The Google account itself is gone. |
+| `invalid_client: …` / `deleted_client: …` | Not the login but `client_secret.json`: the OAuth client was deleted or replaced in the Google Cloud console. Download it again (`YOUTUBE_API_SETUP.md`), then `beatpub auth`. |
+
+Unless it names the client, do what it says:
 
 ```
 beatpub auth
@@ -806,6 +855,9 @@ it, run the same command again; finished steps are skipped. The common ones:
 | `the video has not been uploaded yet` | Run `beatpub upload <folder>` before `beatpub short upload <folder>`. |
 | `no app password is stored` | `beatpub report --set-password` — see [`beatpub report`](#beatpub-report--the-weekly-overview). |
 | `Gmail refused the login` | The app password is wrong or was deleted. Create a new one and run `beatpub report --set-password` again. |
+| `that is not a Gmail app password` | What you entered was not 16 plain letters. Copy the app password from Google and paste it; do not type it. |
+| `the stored app password has a character that cannot be in one` | An older BeatPub stored a mistyped password. Run `beatpub report --set-password` again and paste it. |
+| `set report.email_to … in config.local.yaml` | The mail addresses are missing — see [Private settings](#private-settings-configlocalyaml). |
 | `beat.mp3 is not in …` (from `pack`) | Render the beat first: `beatpub render <folder>` (with `--force` if you cleaned it). |
 | `… is not a link` | `relink` wants the whole link, starting with `https://`. |
 

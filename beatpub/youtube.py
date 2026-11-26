@@ -59,13 +59,44 @@ def login(config: Config) -> Any:
             authorization_prompt_message="Your browser should open now. If it does not, open this link:\n{url}",
             success_message="BeatPub is connected. You can close this tab and go back to the terminal.")
     except Exception as exc:  # oauthlib raises many unrelated classes (denied, timeout, mismatched state)
-        raise YouTubeError(f"the Google login did not finish ({type(exc).__name__}) — run `beatpub auth` again "
+        said = _clean(": ".join(part for part in (getattr(exc, "error", ""), getattr(exc, "description", ""))
+                                if part and isinstance(part, str)))
+        raise YouTubeError(f"the Google login did not finish ({type(exc).__name__}"
+                           f"{' — Google says: ' + said if said else ''}) — run `beatpub auth` again "
                            "and allow access in the browser") from None
     if credentials is None or not credentials.refresh_token:
         raise YouTubeError("Google did not return a refresh token — run `beatpub auth` again and tick the "
                            "permission box on the consent screen")
     save_token(config.token_path, credentials)
     return credentials
+
+
+def _clean(text: str, limit: int = 200) -> str:
+    """One short line of somebody else's text: no markup, no line breaks."""
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", text)).strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def refresh_reason(exc: BaseException) -> str:
+    """
+    Google's own reason for refusing to renew the login, e.g. "invalid_grant: Token has been
+    expired or revoked." — the error code and description of the token endpoint's answer
+    (google-auth raises RefreshError(text, answer)). Empty when it gave none.
+    """
+    args = getattr(exc, "args", ())
+    answer = args[1] if len(args) > 1 else None
+    if isinstance(answer, dict) and answer.get("error"):
+        parts = [answer.get("error"), answer.get("error_description"), answer.get("error_subtype")]
+        return _clean(": ".join(str(part) for part in parts if part))
+    return _clean(str(args[0])) if args else ""
+
+
+def login_refused(exc: BaseException, hint: str = "") -> YouTubeError:
+    """The error for a login Google will not renew: what to run, and Google's reason next to it."""
+    reason = refresh_reason(exc)
+    notes = "; ".join(note for note in (f"Google says: {reason}" if reason else "", hint) if note)
+    return YouTubeError("the saved YouTube login has expired or was revoked — run `beatpub auth` again"
+                        + (f" ({notes})" if notes else ""))
 
 
 def load_credentials(config: Config) -> Any:
@@ -87,9 +118,8 @@ def load_credentials(config: Config) -> Any:
         raise YouTubeError("the saved YouTube login cannot be renewed — run `beatpub auth` again")
     try:
         credentials.refresh(Request())
-    except RefreshError:
-        raise YouTubeError("the saved YouTube login has expired or was revoked — run `beatpub auth` again "
-                           "(while the Google app is in 'Testing', logins expire after 7 days)") from None
+    except RefreshError as exc:
+        raise login_refused(exc, "while the Google app is in 'Testing', logins expire after 7 days") from None
     except TransportError:
         raise YouTubeError("could not reach Google to renew the login — check the internet connection") from None
     save_token(path, credentials)
@@ -165,8 +195,8 @@ def execute(request: Any) -> dict:
         return request.execute()
     except HttpError as exc:
         raise YouTubeError(explain_http_error(exc)) from None
-    except RefreshError:
-        raise YouTubeError("the saved YouTube login has expired or was revoked — run `beatpub auth` again") from None
+    except RefreshError as exc:
+        raise login_refused(exc) from None
     except (TransportError, OSError) as exc:
         raise YouTubeError(f"could not reach YouTube ({type(exc).__name__}) — check the internet connection") from None
 
@@ -363,8 +393,8 @@ def upload_video(service: Any, path: Path, body: dict[str, Any], *, notify_subsc
             if getattr(exc.resp, "status", 0) not in RETRY_STATUS:
                 raise YouTubeError(explain_http_error(exc)) from None
             problem = f"YouTube answered {exc.resp.status}"
-        except RefreshError:
-            raise YouTubeError("the saved YouTube login has expired or was revoked — run `beatpub auth` again") from None
+        except RefreshError as exc:
+            raise login_refused(exc) from None
         except (httplib2.HttpLib2Error, TransportError, OSError) as exc:      # sockets, timeouts, TLS, DNS
             problem = f"connection problem ({type(exc).__name__})"
         if problem:

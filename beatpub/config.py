@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import time
 from pathlib import Path
 from typing import Any
@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 CONFIG_NAME = "config.yaml"
+LOCAL_NAME = "config.local.yaml"     # optional, gitignored: its values override config.yaml on this machine
 PRIVACY_VALUES = ("private", "unlisted", "public")
 
 
@@ -66,6 +67,7 @@ class RotationConfig:
 
 
 TAG_OUTPUTS = ("video", "short", "mp3")
+SHORT_TAG_POSITIONS = ("start", "middle", "none")
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,7 @@ class TagConfig:
     every_seconds: float = 30.0
     gain_db: float = -3.0
     apply_to: tuple[str, ...] = TAG_OUTPUTS
+    short_position: str = "middle"    # the Short's own tag: start | middle | none (the interval applies either way)
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,7 @@ class Config:
     covers: CoversConfig = field(default_factory=CoversConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
     warnings: tuple[str, ...] = ()
+    local_keys: tuple[str, ...] = ()       # what config.local.yaml set, as dotted names (for `doctor`)
 
     @property
     def beats_dir(self) -> Path:
@@ -263,16 +267,20 @@ def parse_tag(data: dict[str, Any]) -> tuple[TagConfig, list[str]]:
     unknown = [name for name in apply_to if name not in TAG_OUTPUTS]
     if unknown:
         raise ConfigError(f"{CONFIG_NAME}: tag.apply_to may list {', '.join(TAG_OUTPUTS)} (got {', '.join(unknown)})")
+    position = str(_typed(raw, "short_position", str, "middle", "tag.")).strip().lower()
+    if position not in SHORT_TAG_POSITIONS:
+        raise ConfigError(f"{CONFIG_NAME}: tag.short_position must be one of {', '.join(SHORT_TAG_POSITIONS)} "
+                          f"(got {position!r})")
     return TagConfig(file=str(_typed(raw, "file", str, "", "tag.")).strip(),
                      at_start=_typed(raw, "at_start", bool, True, "tag."),
-                     every_seconds=every, gain_db=gain, apply_to=apply_to), warnings
+                     every_seconds=every, gain_db=gain, apply_to=apply_to, short_position=position), warnings
 
 
 def parse_config(data: Any, root: Path) -> Config:
     """Validate the parsed YAML of config.yaml. Unknown keys become warnings, not errors."""
     if not isinstance(data, dict):
         raise ConfigError(f"{CONFIG_NAME} must be a list of `key: value` lines")
-    known = {f.name for f in fields(Config)} - {"root", "warnings"}
+    known = {f.name for f in fields(Config)} - {"root", "warnings", "local_keys"}
     warnings = [f"{CONFIG_NAME}: unknown key '{k}' (ignored)" for k in data if k not in known]
 
     artist = str(_typed(data, "artist", str, "")).strip()
@@ -348,13 +356,44 @@ def parse_config(data: Any, root: Path) -> Config:
     )
 
 
-def load_config(root: Path | None = None) -> Config:
-    root = root or find_root()
-    path = root / CONFIG_NAME
+def _read_yaml(path: Path) -> Any:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ConfigError(f"{path} not found") from None
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"{CONFIG_NAME} is not valid YAML: {exc}") from None
-    return parse_config(data, root)
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{path.name} is not valid YAML: {exc}") from None
+
+
+def merge_local(base: dict[str, Any], local: dict[str, Any], where: str = "") -> tuple[dict[str, Any], list[str]]:
+    """
+    `base` with the values of `local` laid over it, and the dotted names of what was set.
+    Blocks are merged key by key; anything else (also a list) replaces the value; an empty
+    value in `local` changes nothing.
+    """
+    merged, names = dict(base), []
+    for key, value in local.items():
+        if value is None:
+            continue
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key], inner = merge_local(merged[key], value, f"{where}{key}.")
+            names += inner
+        else:
+            merged[key] = value
+            names.append(f"{where}{key}")
+    return merged, names
+
+
+def load_config(root: Path | None = None) -> Config:
+    """config.yaml, with config.local.yaml (when there is one) laid over it."""
+    root = root or find_root()
+    data = _read_yaml(root / CONFIG_NAME)
+    names: list[str] = []
+    local_path = root / LOCAL_NAME
+    if local_path.is_file():
+        local = _read_yaml(local_path)
+        if local is not None and not isinstance(local, dict):
+            raise ConfigError(f"{LOCAL_NAME} must be a list of `key: value` lines, like {CONFIG_NAME}")
+        if local and isinstance(data, dict):
+            data, names = merge_local(data, local)
+    return replace(parse_config(data, root), local_keys=tuple(names))

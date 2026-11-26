@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import os
+import re
 import smtplib
 import sys
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import log
-from .config import Config
+from .config import LOCAL_NAME, Config
 from .schedule import QueueEntry, as_local, parse_when
 
 PASSWORD_NAME = "report_password.txt"      # the Gmail app password; gitignored, never printed
@@ -173,6 +174,12 @@ def save_password(config: Config, password: str) -> Path:
     cleaned = "".join(password.split())
     if not cleaned:
         raise ReportError("no password given — nothing was stored")
+    if not re.fullmatch(r"[A-Za-z]{16}", cleaned):         # never echo what was typed
+        odd = sum(1 for char in cleaned if not re.fullmatch(r"[A-Za-z]", char))
+        what = f"{len(cleaned)} characters" + (f", {odd} of them not a plain letter a–z" if odd else "")
+        raise ReportError(f"that is not a Gmail app password: it is exactly 16 plain letters a–z (no digits, no "
+                          f"accented letters), and this was {what} — nothing was stored. Copy it from "
+                          f"{APP_PASSWORD_URL} and paste it instead of typing it")
     path = password_path(config)
     path.write_text(cleaned + "\n", encoding="utf-8")
     if os.name != "nt":
@@ -183,7 +190,7 @@ def save_password(config: Config, password: str) -> Path:
 def read_password(config: Config) -> str:
     try:
         password = password_path(config).read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         password = ""
     if not password:
         raise ReportError("no app password is stored for the report mail — run `beatpub report --set-password` "
@@ -191,11 +198,19 @@ def read_password(config: Config) -> str:
     return password
 
 
+def stored_password_ok(config: Config) -> bool:
+    """Whether the stored app password can be one at all (16 ASCII letters); says nothing about what it is."""
+    try:
+        return bool(re.fullmatch(r"[A-Za-z]{16}", read_password(config)))
+    except ReportError:
+        return False
+
+
 def check_mail_settings(config: Config) -> None:
     missing = [name for name, value in (("email_to", config.report.email_to), ("smtp_user", config.report.smtp_user))
                if "@" not in value]
     if missing:
-        raise ReportError(f"set {' and '.join('report.' + m for m in missing)} in config.yaml to mail the report")
+        raise ReportError(f"set {' and '.join('report.' + m for m in missing)} in {LOCAL_NAME} (next to config.yaml) to mail the report")
 
 
 def build_message(report: Report, sender: str, to: str) -> EmailMessage:
@@ -208,6 +223,13 @@ def build_message(report: Report, sender: str, to: str) -> EmailMessage:
 
 def send(message: EmailMessage, user: str, password: str, smtp: Callable[..., Any] | None = None) -> None:
     """Gmail SMTP: smtp.gmail.com, port 587, STARTTLS, login with the app password."""
+    again = "run `beatpub report --set-password` again and paste the 16 letters"
+    if not password.isascii():                             # smtplib would die with a UnicodeEncodeError
+        raise ReportError(f"the stored app password has a character that cannot be in one (an accented letter?) — "
+                          f"{again} from {APP_PASSWORD_URL}")
+    if not user.isascii():
+        raise ReportError(f"report.smtp_user ({user}) has a character that cannot be in a Gmail address — "
+                          f"correct it in {LOCAL_NAME}")
     try:
         with (smtp or smtplib.SMTP)(SMTP_HOST, SMTP_PORT, timeout=30) as server:
             server.starttls()
@@ -216,6 +238,9 @@ def send(message: EmailMessage, user: str, password: str, smtp: Callable[..., An
     except smtplib.SMTPAuthenticationError:
         raise ReportError(f"Gmail refused the login for {user} — the app password is wrong or was revoked; create a "
                           f"new one at {APP_PASSWORD_URL} and run `beatpub report --set-password`") from None
+    except UnicodeEncodeError:
+        raise ReportError(f"the mail login or an address has a character Gmail cannot take — check report.email_to "
+                          f"and report.smtp_user in {LOCAL_NAME}, then {again}") from None
     except (smtplib.SMTPException, OSError) as exc:
         raise ReportError(f"could not send the report through {SMTP_HOST}:{SMTP_PORT} "
                           f"({type(exc).__name__}) — check the internet connection and try again") from None

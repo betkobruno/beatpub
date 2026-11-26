@@ -237,8 +237,62 @@ def test_expired_token_is_refreshed_and_saved(config, monkeypatch):
         raise RefreshError("invalid_grant")
     config.token_path.write_text(json.dumps(stored), encoding="utf-8")
     monkeypatch.setattr(Credentials, "refresh", revoked)
-    with pytest.raises(YouTubeError, match="run `beatpub auth` again"):
+    with pytest.raises(YouTubeError, match="run `beatpub auth` again") as caught:
         youtube.load_credentials(config)
+    assert "Google says: invalid_grant" in str(caught.value) and "REFRESH" not in str(caught.value)
+
+
+def test_a_refused_login_carries_googles_reason():
+    from google.auth.exceptions import RefreshError
+
+    # what google-auth raises: (text, the token endpoint's answer)
+    gone = RefreshError("invalid_grant: Token has been expired or revoked.",
+                        {"error": "invalid_grant", "error_description": "Token has been expired or revoked."})
+    assert youtube.refresh_reason(gone) == "invalid_grant: Token has been expired or revoked."
+    assert str(youtube.login_refused(gone)) == (
+        "the saved YouTube login has expired or was revoked — run `beatpub auth` again "
+        "(Google says: invalid_grant: Token has been expired or revoked.)")
+    assert str(youtube.login_refused(gone, "logins expire after 7 days")).endswith(
+        "(Google says: invalid_grant: Token has been expired or revoked.; logins expire after 7 days)")
+    deleted = RefreshError("x", {"error": "deleted_client", "error_description": "The OAuth client was deleted."})
+    assert "Google says: deleted_client: The OAuth client was deleted." in str(youtube.login_refused(deleted))
+    subtype = RefreshError("x", {"error": "invalid_grant", "error_description": "Bad Request",
+                                 "error_subtype": "invalid_rapt"})
+    assert youtube.refresh_reason(subtype) == "invalid_grant: Bad Request: invalid_rapt"
+    # no answer, a bare text, or a page of HTML: still one short line, and the hint is always there
+    assert youtube.refresh_reason(RefreshError()) == ""
+    assert str(youtube.login_refused(RefreshError())).endswith("run `beatpub auth` again")
+    assert youtube.refresh_reason(RefreshError("invalid_grant")) == "invalid_grant"
+    page = youtube.refresh_reason(RefreshError("<html><body>\n" + "Error 400 " * 80 + "</body></html>"))
+    assert "<" not in page and "\n" not in page and len(page) <= 200
+
+
+def test_a_refused_login_during_a_request_or_an_upload_says_why(tmp_path: Path):
+    from google.auth.exceptions import RefreshError
+
+    answer = {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}
+
+    class Refused:
+        def execute(self):
+            raise RefreshError("invalid_grant: Token has been expired or revoked.", answer)
+
+        def next_chunk(self):
+            return self.execute()
+
+    with pytest.raises(YouTubeError, match="Google says: invalid_grant: Token has been expired or revoked"):
+        youtube.execute(Refused())
+
+    class Service:
+        def videos(self):
+            return self
+
+        def insert(self, **kw):
+            return Refused()
+
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"0" * 64)
+    with pytest.raises(YouTubeError, match="beatpub auth.*Google says: invalid_grant"):
+        youtube.upload_video(Service(), video, {}, sleep=lambda seconds: None)
 
 
 def test_revoke_deletes_the_token_even_offline(config, monkeypatch):

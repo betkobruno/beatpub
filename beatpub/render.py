@@ -264,7 +264,7 @@ def frame_text(meta: Meta, artist: str) -> dict | None:
 def video_command(frame: Path, audio: Path, video: Path, duration: float, *, zoom: bool = False,
                   fps: int = 30, crf: int = 20, preset: str = "medium", audio_bitrate: str = "384k",
                   tag_track: Path | None = None) -> list[str]:
-    """`tag_track` (optional) = the producer-tag track, mixed over the beat with amix."""
+    """`tag_track` (optional) = the producer-tag track, mixed over the beat (amix + limiter)."""
     from .audiotag import mix_filter
 
     total_frames = int(round(duration * fps))

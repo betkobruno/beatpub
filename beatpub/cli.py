@@ -106,6 +106,8 @@ def doctor() -> None:
         rows.append(("ok", "config.yaml", f"artist {config.artist} · default privacy {config.privacy_default} · "
                      f"audit {'passed' if config.audit_passed else 'not passed (uploads stay private)'}"))
         rows += [("warn", "config.yaml", w.removeprefix("config.yaml: ")) for w in config.warnings]
+        if config.local_keys:
+            rows.append(("ok", "config.local.yaml", f"sets {', '.join(config.local_keys)}"))
     except ConfigError as exc:
         rows.append(("FAIL", "config.yaml", str(exc)))
 
@@ -120,7 +122,8 @@ def doctor() -> None:
             found = config.tag_path.is_file()
             rows.append(("ok" if found else "FAIL", "producer tag",
                          f"{t.file} · {'at 0:00 and ' if t.at_start else ''}every {t.every_seconds:g} s at "
-                         f"{t.gain_db:+g} dB · on {', '.join(t.apply_to) or 'nothing'}" if found else
+                         f"{t.gain_db:+g} dB · on {', '.join(t.apply_to) or 'nothing'} · the Short's own tag: "
+                         f"{t.short_position}" if found else
                          f"{config.tag_path} not found — put the tag there or empty `file:` under `tag:` in config.yaml"))
         if config.covers_dir:
             waiting = len(pool_covers(config.covers_dir))
@@ -137,8 +140,11 @@ def doctor() -> None:
 
         if config.report.email_to:
             stored = reporting.password_path(config).is_file()
-            rows.append(("ok" if stored else "warn", "report mail",
-                         f"to {config.report.email_to} · app password stored" if stored else
+            usable = stored and reporting.stored_password_ok(config)
+            rows.append(("ok" if usable else "warn", "report mail",
+                         f"to {config.report.email_to} · app password stored" if usable else
+                         "the stored app password is not 16 plain letters — run `beatpub report --set-password` again"
+                         if stored else
                          "no app password stored — run `beatpub report --set-password` before `beatpub report --send`"))
 
         ok, detail = secret_status(config.token_path, ("refresh_token", "token"))

@@ -39,6 +39,11 @@ anything cloud-hosted.
   would be sent.
 - Secrets (`client_secret.json`, `token.json`, `report_password.txt`) live in the project
   root, are gitignored, and are never printed.
+- `config.local.yaml` (project root, gitignored, optional) is laid over `config.yaml` by
+  `load_config`: nested blocks are merged key by key, any other value (also a list) replaces
+  the one in `config.yaml`, an empty value changes nothing; the result is validated as one
+  config. Personal values — `report.email_to`, `report.smtp_user` — live there and are not
+  in the committed `config.yaml`. `doctor` lists the keys it sets.
 - Nothing already on YouTube is changed, with one exception: `relink` rewrites a
   description to add the beat's link, after showing the change and asking (unless `--yes`).
 - **Until the YouTube API compliance audit passes, every upload is forced to private by
@@ -61,11 +66,12 @@ beatpub/
   README.md                 install + usage (you write it; keep it short and current)
   pyproject.toml
   config.yaml               owner-editable settings (already filled with the owner's links)
+  config.local.yaml         this machine's overrides of config.yaml, e.g. the report's mail addresses (gitignored)
   .gitignore
   beatpub/
     __init__.py
     cli.py                  typer app: new, render, learn, draft, approve, upload, thumbnail, run, auth, doctor, short, stats, queue, clean, report, pack, relink
-    config.py               load/validate config.yaml
+    config.py               load/validate config.yaml (+ config.local.yaml laid over it)
     meta.py                 beats/<slug>/meta.yaml + the file-name parser + input discovery
     render.py               16:9 frame, thumbnail, ffmpeg video, mp3 + tags   (port of scripts/render.py)
     short.py                9:16 frame, section picker, ffmpeg short            (port of scripts/short.py)
@@ -74,7 +80,7 @@ beatpub/
     log.py                  published.csv
     schedule.py             the scheduling chain: next free slot, queue; finding beat and month folders
     rotation.py             the artist rotation: which pair a beat's draft gets
-    audiotag.py             the producer tag: positions, the numpy tag track, the amix filter
+    audiotag.py             the producer tag: positions, the numpy tag track, the amix + limiter filter
     report.py               `beatpub report`: contents, text + HTML, Gmail SMTP, the schtasks command
     beatstars.py            `pack` (out/beatstars/) and `relink` (meta.yaml line, description patch)
   assets/
@@ -243,18 +249,23 @@ behaviour identical. Keep `scripts/render.py` runnable on its own.
   duration − audio duration| < 0.5 s. Non-zero exit on mismatch.
 - **Producer tag** (`beatpub/audiotag.py`; package only, the stand-alone scripts do not have
   it). `config.yaml` → `tag: {file, at_start, every_seconds, gain_db, apply_to: [video,
-  short, mp3]}`; no block or `file: ""` = no tag. Positions = 0 s when `at_start`, then
+  short, mp3], short_position}`; no block or `file: ""` = no tag (the owner has `at_start:
+  false`). Positions = 0 s when `at_start`, then
   `k × every_seconds`, kept only where `position + tag length ≤ duration` (never past the
   end of the beat). The tag is decoded by ffmpeg to float32 stereo at the beat's sample
   rate (a mono tag is doubled in numpy, not by ffmpeg, which would turn it down 3 dB),
   placed on a silent numpy track of the beat's length at `gain_db`, written as a 16-bit WAV
   work file (`out/tag_track.wav`, deleted after the render) and mixed over the beat by
   ffmpeg: `[beat]aformat=sample_fmts=fltp:channel_layouts=stereo[beat];[track]aformat=…[tag];
-  [beat][tag]amix=inputs=2:duration=first:normalize=0` — the beat's level is untouched, no
-  limiter. Applied to the outputs in `apply_to`; with `mp3`, an MP3 source is encoded again
+  [beat][tag]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.966051:level=disabled`
+  — amix leaves the beat's level alone, and the limiter behind it (ceiling −0.3 dBFS;
+  `level=disabled`, or alimiter turns its output back up to 0 dBFS) keeps a beat mastered
+  near 0 dB from clipping under the tag. Only tagged outputs get the limiter; an output
+  without a tag is the beat as exported. Applied to the outputs in `apply_to`; with `mp3`, an MP3 source is encoded again
   (it can no longer be copied) and the note says so. The source audio file is never
   modified. The tag file and its settings are part of the render fingerprint (only when a
-  tag is configured), so changing them re-renders. Missing tag file → clear error.
+  tag is configured), so changing them re-renders — each output by what it uses: `at_start`
+  the video and the MP3, `short_position` the Short. Missing tag file → clear error.
 - **Cover pool.** `config.yaml` → `covers: {folder}`. A beat folder that has an audio file
   but no image takes the oldest file (mtime, then name) with an image extension from the
   pool at `render` / `short render`: copied into the beat folder, then the original is
@@ -290,9 +301,12 @@ behaviour identical. Keep `scripts/render.py` runnable on its own.
   AAC 128k 48 kHz stereo; `+faststart`. Default = the still picture only. `short_wave:
   true` overlays `showwaves=s=1080x200:mode=cline:rate=30:colors=white@0.85:scale=sqrt`
   at y=1330 (frame converted to rgba first, then `format=yuv420p`).
-- Producer tag (when `short` is in `tag.apply_to`): always one at the clip's own start,
-  then every `every_seconds` within the clip, same fit rule; mixed with amix after the
-  fades, so the tag itself is not faded.
+- Producer tag (when `short` is in `tag.apply_to`): the Short's own tag where
+  `tag.short_position` says — `middle` (default: centred, at `(length − tag length) / 2`),
+  `start` (0 s) or `none` — independent of `at_start`; plus one every `every_seconds`
+  within the clip, counted from its start, same fit rule (with `none` these are the only
+  ones); an interval tag that would overlap the Short's own is left out. Mixed with amix
+  after the fades, so the tag itself is not faded; the limiter comes last.
 - Verify: 1080×1920, h264/yuv420p (accept yuvj420p with a note), aac/48000, duration =
   section ± 0.3 s, ≤ 180 s. `short_cover.jpg` = the still.
 
@@ -300,7 +314,10 @@ behaviour identical. Keep `scripts/render.py` runnable on its own.
 
 **Auth.** `InstalledAppFlow.from_client_secrets_file("client_secret.json", SCOPES)` with
 `run_local_server(port=0)`; persist to `token.json`; refresh silently; on `RefreshError`
-tell the owner to run `beatpub auth` again. One scope:
+tell the owner to run `beatpub auth` again and print Google's own reason next to the hint
+("… (Google says: invalid_grant: Token has been expired or revoked.)" — the `error`,
+`error_description` and `error_subtype` of the token endpoint's answer, one line, never
+the token), at the silent refresh, in a request and in an upload alike. One scope:
 `https://www.googleapis.com/auth/youtube` (covers upload, thumbnails, playlists, list).
 
 **learn.** `channels.list(part=contentDetails, mine=true)` → uploads playlist id →
@@ -389,7 +406,8 @@ which artists work" comparison; `hook_text` and `short_layout` are logged with e
 `artist_pair` with every upload. An older `published.csv` gets the new columns added, empty,
 the first time a row is appended.)
 
-**report.** `config.yaml` → `report: {email_to, smtp_user, days}`. Rows of `published.csv`
+**report.** `report: {email_to, smtp_user, days}` — `days` in `config.yaml`, the two
+addresses in `config.local.yaml`. Rows of `published.csv`
 uploaded in the last `days` days (`--days` overrides) with `videos.list(part=statistics)`
 numbers: per upload kind (video / Short), title, views, likes, comments and publish date
 (`publishAt`; else the upload time when public; else "private (uploaded …)"); totals for
@@ -399,9 +417,13 @@ uploads is too few to compare pairs). Printed with rich. `--send`: the same as a
 multipart mail (plain text + HTML tables, every value escaped) via `smtplib.SMTP
 ("smtp.gmail.com", 587)` → `starttls()` → `login(report.smtp_user, app password)` →
 `send_message`, From `smtp_user`, To `email_to`. The app password is stored by
-`report --set-password` (hidden prompt; the spaces Google shows are stripped) in
+`report --set-password` (hidden prompt; the spaces Google shows are stripped; anything
+that is not then exactly 16 ASCII letters is refused with a message that counts the
+characters without repeating them, and nothing is stored) in
 `report_password.txt` in the project root — gitignored, chmod 600 off Windows, never
-printed, not in any error message. If YouTube cannot be asked (expired login), the
+printed, not in any error message. A stored password or `smtp_user` with a non-ASCII
+character (smtplib would raise `UnicodeEncodeError`) is refused before anything is sent,
+with the hint to run `report --set-password` again. If YouTube cannot be asked (expired login), the
 report still prints and is still mailed, with a note in place of the numbers. `--dry-run`
 prints the statistics request and who would be mailed; it contacts nobody. `--schedule`
 runs `schtasks /Create /TN "BeatPub weekly report" /TR "\"<venv>\Scripts\beatpub.exe\"
@@ -474,7 +496,9 @@ with quotes/emoji; title that exceeds 100 chars after templating; folder and use
 with spaces and non-ASCII characters; ffmpeg missing; stale token; interrupted upload
 (resume); running `upload` twice; `publish` datetime in the past; playlist name not found
 (warn, skip); `short upload` before `upload`; a tag longer than the beat or the Short (no
-tag, one-line note); a mono tag or a mono beat; the tag file missing; an empty or missing
+tag, one-line note); a mono tag or a mono beat; the tag file missing; a beat mastered at 0 dBFS
+under the tag; `at_start: false` with a beat shorter than the interval (no tag, one-line
+note); a `config.local.yaml` that is empty, not a mapping or invalid YAML; an empty or missing
 cover pool; the same file name twice in `covers/used/`; a rotation pair removed from
 `config.yaml` after a beat took it (that beat takes the next pair at its next draft).
 
@@ -498,17 +522,22 @@ Producer tag + cover pool (`tests/test_acceptance_tag.py`): a generated 1 s, 3 k
 (nothing in the fixture beat is near that frequency), `every_seconds: 20`, a pool of two
 pictures and a fixture beat folder without one. `beatpub render` takes the older picture
 (original now in `covers/used/`); the tag is detected in the decoded sound of `video.mp4`
-and `beat.mp3` at 0, 20 and 40 s ± 0.1 s (not at 60) at −3 dB; `short.mp4` has it at 0 and
-20 s of the clip and the section pick is unchanged; the source WAV is byte-identical; no
+and `beat.mp3` at 0, 20 and 40 s ± 0.1 s (not at 60) at −3 dB; `short.mp4` has it in the
+middle of the clip (14.71 s) and at 20 s, at 0 and 20 s with `short_position: start`, at
+20 s only with `none` (the video is not rendered again for that), and the section pick is
+unchanged; a full-scale beat mixed with the tag peaks above 1.2 without the limiter and at
+−0.3 dBFS with it; the source WAV is byte-identical; no
 tag track is left in `out/`; a second run does nothing; `apply_to: [video]` re-renders the
 MP3 and the Short without a tag; an MP3 source is tagged too; a missing tag file is a
-one-line error. Unit tests cover the positions, the numpy track, the ffmpeg commands, the
+one-line error. Unit tests cover the positions (beat and Short), the numpy track, the ffmpeg commands, the
 rotation (round-robin, wrap-around, own `type_beat` skipped, redraft keeps the pair,
 `--folder` dry run, log / queue / stats) and the pool (oldest first, `used/`, empty).
 
 Report, pack, relink (unit tests, fakes for SMTP / schtasks / YouTube): the report's
 window, totals, queue-through-last-date and pair table; HTML escaping; SMTP host, port,
-STARTTLS, login; the password never appears in output; the exact schtasks command; `pack`
+STARTTLS, login; the password never appears in output; `--set-password` refuses what is
+not 16 ASCII letters; a stored non-ASCII password is an error line, not a traceback; the
+addresses come from `config.local.yaml`; the exact schtasks command; `pack`
 contents and idempotence; `relink` on real template output — the patched description
 equals a fresh draft with the link, a hand-edited description differs by the one line only,
 the update body differs from the fetched snippet only in `description`, and the real

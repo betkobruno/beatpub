@@ -233,7 +233,7 @@ def frame_for(cover: Image.Image, meta: Meta, artist: str) -> Image.Image:
 # ----------------------------------------------------------------------------- encode
 def short_command(frame: Path, audio: Path, short: Path, start: float, length: float, *, wave: bool = False,
                   fps: int = 30, crf: int = 20, preset: str = "medium", tag_track: Path | None = None) -> list[str]:
-    """`tag_track` (optional) = the clip's producer-tag track, mixed over the faded beat with amix."""
+    """`tag_track` (optional) = the clip's producer-tag track, mixed over the faded beat (amix + limiter)."""
     fade_out = min(0.6, length / 4)
     audio_chain = f"[1:a]afade=t=in:st=0:d=0.15,afade=t=out:st={length - fade_out:.3f}:d={fade_out:.3f}"
     if tag_track:
@@ -286,7 +286,7 @@ def render_short(folder: Path, meta: Meta, artist: str, *, force: bool = False, 
                  say: Say = print, tag: "TagSpec | None" = None, cover: Path | None = None) -> bool:
     """
     beats/<slug> → out/short.mp4 short_frame.png short_cover.jpg short_pick.json.
-    `tag`: the producer tag — once at the start of the clip, then at its interval within the clip.
+    `tag`: the producer tag — the Short's own (start, middle or none) plus its interval within the clip.
     `cover`: use this picture instead of the one in the folder (a dry run with the cover pool).
     Returns False when the outputs were already current (nothing done).
     """
@@ -304,7 +304,7 @@ def render_short(folder: Path, meta: Meta, artist: str, *, force: bool = False, 
     if meta.short_text:                      # these are only drawn with short_text
         params.update({"title": meta.title, "credit": credit, "key": meta.key})
     if tag:                                  # only then, so Shorts from before the tag stay current without one
-        params["tag"] = tag.params
+        params["tag"] = tag.short_params
     fp = fingerprint([audio, cover_path] + ([tag.path] if tag and tag.path.is_file() else []), params)
     if not force and not dry_run and is_current(out, "short", fp, SHORT_OUTPUTS):
         say(f"short: up to date in {out} — nothing to do (use --force to render again)")
@@ -331,13 +331,13 @@ def render_short(folder: Path, meta: Meta, artist: str, *, force: bool = False, 
         frame.save(frame_path, "PNG", compress_level=3)   # PNG (RGB) → ffmpeg makes limited-range yuv420p
         frame.save(cover_out, "JPEG", quality=90)         # the 9:16 thumbnail
 
-    # 3) encode, with the producer tag over the clip: at its start, then at the interval
+    # 3) encode, with the producer tag over the clip: the Short's own, then at the interval
     track_path = out / TAG_TRACK
     try:
         tagged = False
         if tag:
             from .audiotag import make_track
-            tagged = make_track(tag, audio, length, track_path, at_start=True, say=say, dry_run=dry_run)
+            tagged = make_track(tag, audio, length, track_path, short=True, say=say, dry_run=dry_run)
         say("short:")
         run(short_command(frame_path, audio, short_path, start, length, wave=meta.short_wave, fps=fps, crf=crf,
                           preset=preset, tag_track=track_path if tagged else None), say, dry_run)

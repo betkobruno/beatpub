@@ -242,6 +242,7 @@ def test_mail_settings_are_needed(project: Path, smtp):
     assert "last 3 days" in run("report")                               # printing needs no mail settings
     error = run("report", "--send", code=1)
     assert "report.email_to" in error and "report.smtp_user" in error and smtp.log == []
+    assert "config.local.yaml" in error
     assert "report.email_to" in run("report", "--set-password", code=1, input="x\n")
     with pytest.raises(report.ReportError, match="nothing was stored"):
         report.save_password(load_config(project), "   ")
@@ -283,3 +284,66 @@ def test_schedule_registers_the_weekly_task(project: Path, monkeypatch, tmp_path
 
 def test_the_password_file_is_gitignored():
     assert "report_password.txt" in (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+
+
+def test_mail_settings_come_from_config_local(project: Path, smtp):
+    data = {**CONFIG_DATA, "report": {"days": 7}}
+    (project / "config.yaml").write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    (project / "config.local.yaml").write_text(
+        "report:\n  email_to: private@example.com\n  smtp_user: mailer@example.com\n", encoding="utf-8")
+    report.save_password(load_config(project), PASSWORD)
+    assert "sent to private@example.com" in run("report", "--send")
+    assert smtp.log[2] == ("login", "mailer@example.com", PASSWORD) and smtp.log[3][1] == "private@example.com"
+
+
+@pytest.mark.parametrize("typed, says", [
+    ("abcd wxyz abcd wxyň", "16 characters, 1 of them not a plain letter"),      # the crash: an accented letter
+    ("abcd wxyz abcd wxy", "15 characters"),
+    ("abcd wxyz abcd wxyz a", "17 characters"),
+    ("abcd wxyz abcd wxy1", "16 characters, 1 of them not a plain letter"),
+    ("my-normal-password!", "19 characters, 3 of them not a plain letter"),
+])
+def test_set_password_takes_16_plain_letters_only(project: Path, typed: str, says: str):
+    output = run("report", "--set-password", code=1, input=typed + "\n")
+    assert "not a Gmail app password" in output and "nothing was stored" in output
+    assert says in " ".join(output.split())
+    assert typed not in output and "".join(typed.split()) not in output and "ň" not in output
+    assert "Traceback" not in output and not (project / "report_password.txt").exists()
+
+
+def test_set_password_strips_the_spaces_google_shows(project: Path):
+    run("report", "--set-password", input="  ABCD wxyz\tabcd  wxyz \n")
+    assert (project / "report_password.txt").read_text(encoding="utf-8") == "ABCDwxyzabcdwxyz\n"
+
+
+def test_a_stored_password_with_an_accented_letter_is_explained_not_a_traceback(project: Path, smtp, monkeypatch):
+    bad = "abcdwxyzabcdwxyň"                                    # stored by a version that did not check
+    (project / "report_password.txt").write_text(bad + "\n", encoding="utf-8")
+    output = run("report", "--send", code=1)
+    assert "beatpub report --set-password" in " ".join(output.split()) and "again" in output
+    assert "Traceback" not in output and "UnicodeEncodeError" not in output and bad not in output and "ň" not in output
+    assert smtp.log == []                                       # refused before anything is sent to Gmail
+    doctor = " ".join(run("doctor").split())
+    assert "the stored app password is not 16 plain letters" in doctor and bad not in doctor
+
+    message = report.build_message(make(), "sender@example.com", "owner@example.com")
+    with pytest.raises(report.ReportError, match="report.smtp_user"):
+        report.send(message, "sendeň@example.com", PASSWORD)
+
+    # the real smtplib raises UnicodeEncodeError from inside login(); that is caught as well
+    class Encodes(FakeSMTP):
+        def login(self, user, password):
+            "\0ň".encode("ascii")
+
+    monkeypatch.setattr(smtplib, "SMTP", Encodes)
+    with pytest.raises(report.ReportError, match="--set-password") as caught:
+        report.send(message, "sender@example.com", PASSWORD)
+    assert PASSWORD not in str(caught.value)
+
+
+def test_the_real_smtplib_cannot_log_in_with_a_non_ascii_password():
+    """Why send() checks first: this is the crash, straight from the standard library."""
+    server = smtplib.SMTP()
+    server.user, server.password = "sender@example.com", "abcdwxyzabcdwxyň"
+    with pytest.raises(UnicodeEncodeError):
+        server.auth("PLAIN", server.auth_plain)                 # encodes before it sends anything

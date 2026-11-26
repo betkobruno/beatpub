@@ -37,6 +37,15 @@ Short, uploaded to your channel with titles, descriptions and tags in your house
 `beatpub report --send`, stored by `beatpub report --set-password`) are private; they are gitignored and
 never printed. `beatpub report --schedule` registers the Monday 09:00 mail in the Windows Task Scheduler.
 
+`config.local.yaml` (gitignored, optional) overrides `config.yaml` on this computer: any line can be
+repeated there and its value wins; blocks are merged key by key. The report's mail addresses live there:
+
+```yaml
+report:
+  email_to: you@gmail.com      # who gets `beatpub report --send`
+  smtp_user: you@gmail.com     # the Gmail account that sends it
+```
+
 ## Per beat
 
 ```
@@ -61,8 +70,9 @@ beatpub clean --folder 2027-01                    # afterwards: delete the big r
 - Title, BPM, key and co-producers come from the file name; moods and `free` from `defaults:` in
   `config.yaml`; the artists from `rotation:` — each new draft takes the next pair. A `meta.yaml`
   (`beatpub new <slug>`) is only for a beat that differs.
-- The producer tag (`tag:` in `config.yaml`) is mixed over the beat at 0:00 and every 30 s in the video,
-  the Short and the MP3; your beat file is never changed.
+- The producer tag (`tag:` in `config.yaml`) is mixed over the beat every 30 s in the video and the MP3
+  (`at_start: true` adds one at 0:00) and once in the middle of the Short (`short_position: start | middle |
+  none`), with a limiter at −0.3 dBFS behind the mix; your beat file is never changed.
 - A beat folder without a picture takes the oldest photo from `covers\`; the original moves to `covers\used\`.
 - Nothing is uploaded without your approval (`--yes` skips the question). `--dry-run` works on
   every command.
